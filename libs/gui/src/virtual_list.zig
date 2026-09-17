@@ -729,8 +729,8 @@ test "virtualList: an off-screen selected row stays focused, is not a Tab stop, 
     try std.testing.expect(range.first > 0);
     try std.testing.expectEqual(rowId(row_base, 0), ctx.state.focused_id);
     var list_stop = false;
-    for (ctx.focus_order.items) |id| {
-        if (id == rowId(row_base, 0)) list_stop = true;
+    for (ctx.focus_order.items) |entry| {
+        if (entry.id == rowId(row_base, 0)) list_stop = true;
     }
     try std.testing.expect(!list_stop);
 
@@ -746,8 +746,8 @@ test "virtualList: an off-screen selected row stays focused, is not a Tab stop, 
     _ = build(&ctx, list_id, &scroll, opts, row_base, other, 1);
     ctx.endFrame();
     var returned = false;
-    for (ctx.focus_order.items) |id| {
-        if (id == rowId(row_base, 1)) returned = true;
+    for (ctx.focus_order.items) |entry| {
+        if (entry.id == rowId(row_base, 1)) returned = true;
     }
     try std.testing.expect(returned);
 }

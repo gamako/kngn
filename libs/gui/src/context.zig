@@ -157,7 +157,10 @@ const LayerScope = struct {
     root_order: u16 = 0,
 };
 
-const FocusScopeEntry = struct {
+/// One widget of this frame's keyboard traversal order, with the layer scope it was submitted in.
+/// `enabled` is whether that scope may take the focus this frame (`layerScopeFor` decides).
+const FocusEntry = struct {
+    id: Id,
     layer_key: ?LayerKey = null,
     enabled: bool = true,
 };
@@ -317,6 +320,9 @@ pub const ScrollAreaRecord = struct {
     /// Root order: 0 for main, increasing with the visual layer root order.
     root_order: u16 = 0,
     serial: u16 = 0,
+    /// The layer scope the area was submitted in; null is the main tree. `root_order` is
+    /// derived from it at the end of the frame.
+    layer_key: ?LayerKey = null,
 };
 
 /// Pick the wheel-chain head from previous-frame geometry: frontmost root whose viewport contains
@@ -330,7 +336,7 @@ pub fn pickWheelChainHead(records: []const ScrollAreaRecord, mouse: Vec2) Id {
     var best_root_order: i32 = -1;
     var best_depth: i32 = -1;
     var best_serial: i32 = -1;
-    for (records) |rec| {
+    for (records) |*rec| {
         if (rec.rect.w == 0 or rec.rect.h == 0) continue;
         const rw: i32 = @intCast(rec.rect.w);
         const rh: i32 = @intCast(rec.rect.h);
@@ -474,12 +480,11 @@ pub const Context = struct {
     /// is updated only in endFrame (first half of the frame still holds previous-frame values = sync hit-test contract).
     rect_cache: std.AutoHashMapUnmanaged(Id, CachedRect) = .empty,
     /// Widgets that took part in keyboard focus traversal this frame, in submission order —
-    /// which is draw order, so Tab walks the interface the way it looks. Cleared every frame with
-    /// the capacity kept, so a steady interface reallocates nothing after the first frame.
-    focus_order: std.ArrayList(Id) = .empty,
-    /// Scope metadata parallel to `focus_order`. Inactive entries remain recorded so the
-    /// resolver can preserve the main focus while a modal route owns the current frame.
-    focus_scope_order: std.ArrayList(FocusScopeEntry) = .empty,
+    /// which is draw order, so Tab walks the interface the way it looks — each with the layer
+    /// scope it was submitted in. Entries of an inactive scope stay recorded so the resolver can
+    /// preserve the main focus while a modal route owns the current frame. Cleared every frame
+    /// with the capacity kept, so a steady interface reallocates nothing after the first frame.
+    focus_order: std.ArrayList(FocusEntry) = .empty,
     /// A Tab press waiting to be resolved at the end of the frame, once `focus_order` is complete.
     focus_move: enum { none, next, prev } = .none,
     /// The text fields submitted this frame, enabled ones only. `focus_order` records every
@@ -509,10 +514,9 @@ pub const Context = struct {
     wheel_remaining_seeded: bool = false,
     /// Previous-frame ScrollArea geometry (order only). Swapped with `scroll_areas_cur` in beginFrame.
     scroll_areas_prev: std.ArrayList(ScrollAreaRecord) = .empty,
-    scroll_area_layers_prev: std.ArrayList(?LayerKey) = .empty,
-    /// This frame's ScrollArea records, written in `endScrollArea` and given settled rects in endFrame.
+    /// This frame's ScrollArea records, written in `endScrollArea` and given settled rects and
+    /// root orders in endFrame.
     scroll_areas_cur: std.ArrayList(ScrollAreaRecord) = .empty,
-    scroll_area_layers_cur: std.ArrayList(?LayerKey) = .empty,
     /// Whether `ensureWheelChain` has sealed this frame's chain head.
     wheel_chain_ready: bool = false,
     /// Viewport id of the chain head (0 = none). Only this area consumes wheel in begin.
@@ -688,13 +692,10 @@ pub const Context = struct {
         self.layer_owner_map.deinit(self.gpa);
         self.per_id_state.deinit(self.gpa);
         self.focus_order.deinit(self.gpa);
-        self.focus_scope_order.deinit(self.gpa);
         self.text_input_ids.deinit(self.gpa);
         self.scroll_stack.deinit(self.gpa);
         self.scroll_areas_prev.deinit(self.gpa);
-        self.scroll_area_layers_prev.deinit(self.gpa);
         self.scroll_areas_cur.deinit(self.gpa);
-        self.scroll_area_layers_cur.deinit(self.gpa);
         self.draw_holder.list.deinit();
         self.id_stack.deinit();
         self.input.deinit();
@@ -788,7 +789,6 @@ pub const Context = struct {
         self.animation_seen_press = 0;
         self.composition = .{};
         self.focus_order.clearRetainingCapacity();
-        self.focus_scope_order.clearRetainingCapacity();
         self.text_input_ids.clearRetainingCapacity();
         self.focus_move = .none;
         self.wheel_remaining = .{};
@@ -798,10 +798,6 @@ pub const Context = struct {
             self.scroll_areas_prev = self.scroll_areas_cur;
             self.scroll_areas_cur = tmp;
             self.scroll_areas_cur.clearRetainingCapacity();
-            const layer_tmp = self.scroll_area_layers_prev;
-            self.scroll_area_layers_prev = self.scroll_area_layers_cur;
-            self.scroll_area_layers_cur = layer_tmp;
-            self.scroll_area_layers_cur.clearRetainingCapacity();
         }
         self.wheel_chain_ready = false;
         self.wheel_chain_head = 0;
@@ -1200,8 +1196,8 @@ pub const Context = struct {
         self.requireFrame("registerFocusable");
         self.requireInteractiveAllowed("registerFocusable");
         if (id == 0) return;
-        self.focus_order.append(self.gpa, id) catch @panic("Context.registerFocusable: OOM");
-        self.focus_scope_order.append(self.gpa, .{
+        self.focus_order.append(self.gpa, .{
+            .id = id,
             .layer_key = self.current_layer_scope.layer_key,
             .enabled = self.current_layer_scope.focus_enabled,
         }) catch @panic("Context.registerFocusable: OOM");
@@ -1269,13 +1265,12 @@ pub const Context = struct {
     fn resolveFocusMove(self: *Context) void {
         const direction = self.focus_move;
         if (direction == .none) return;
-        requireContract(self.focus_order.items.len == self.focus_scope_order.items.len, "focus scope metadata is out of sync");
 
         // Reachability is decided from the rect cache endFrame has just refreshed, so this reads
         // the geometry of the frame that is ending, not of the one before it.
         var reachable: usize = 0;
-        for (self.focus_order.items, 0..) |id, i| {
-            if (self.focusEntryAllowed(i) and self.focusReachable(id)) reachable += 1;
+        for (self.focus_order.items) |*entry| {
+            if (self.focusEntryAllowed(entry) and self.focusReachable(entry.id)) reachable += 1;
         }
         // Nothing to land on. Leaving focus_claimed_this_frame alone matters: raising it here would
         // suppress the outside-click clear for a move that never happened.
@@ -1283,8 +1278,8 @@ pub const Context = struct {
 
         const current = self.state.focused_id;
         var current_index: ?usize = null;
-        for (self.focus_order.items, 0..) |id, i| {
-            if (id == current and self.focusEntryAllowed(i) and self.focusReachable(id)) {
+        for (self.focus_order.items, 0..) |*entry, i| {
+            if (entry.id == current and self.focusEntryAllowed(entry) and self.focusReachable(entry.id)) {
                 current_index = i;
                 break;
             }
@@ -1301,23 +1296,23 @@ pub const Context = struct {
                     .prev => (start + len - (step % len)) % len,
                     .none => unreachable,
                 };
-                const id = self.focus_order.items[i];
-                if (self.focusEntryAllowed(i) and self.focusReachable(id)) break :blk id;
+                const entry = &self.focus_order.items[i];
+                if (self.focusEntryAllowed(entry) and self.focusReachable(entry.id)) break :blk entry.id;
             }
             break :blk current;
         } else blk: {
             // The focus is gone (or was never in the order): start from whichever end the
             // direction implies.
             switch (direction) {
-                .next => for (self.focus_order.items, 0..) |id, i| {
-                    if (self.focusEntryAllowed(i) and self.focusReachable(id)) break :blk id;
+                .next => for (self.focus_order.items) |*entry| {
+                    if (self.focusEntryAllowed(entry) and self.focusReachable(entry.id)) break :blk entry.id;
                 },
                 .prev => {
                     var i = self.focus_order.items.len;
                     while (i > 0) {
                         i -= 1;
-                        const id = self.focus_order.items[i];
-                        if (self.focusEntryAllowed(i) and self.focusReachable(id)) break :blk id;
+                        const entry = &self.focus_order.items[i];
+                        if (self.focusEntryAllowed(entry) and self.focusReachable(entry.id)) break :blk entry.id;
                     }
                 },
                 .none => unreachable,
@@ -1327,9 +1322,9 @@ pub const Context = struct {
 
         self.state.focused_id = next_id;
         self.focused_layer_key = null;
-        for (self.focus_order.items, 0..) |id, i| {
-            if (id == next_id and self.focusEntryAllowed(i) and self.focusReachable(id)) {
-                self.focused_layer_key = self.focus_scope_order.items[i].layer_key;
+        for (self.focus_order.items) |*entry| {
+            if (entry.id == next_id and self.focusEntryAllowed(entry) and self.focusReachable(entry.id)) {
+                self.focused_layer_key = entry.layer_key;
                 break;
             }
         }
@@ -1337,8 +1332,7 @@ pub const Context = struct {
         self.state.focus_claimed_this_frame = true;
     }
 
-    fn focusEntryAllowed(self: *const Context, index: usize) bool {
-        const entry = self.focus_scope_order.items[index];
+    fn focusEntryAllowed(self: *const Context, entry: *const FocusEntry) bool {
         if (!entry.enabled) return false;
         const frontmost = self.layer_route.frontmost_key orelse return entry.layer_key == null;
         const owner = entry.layer_key orelse return false;
@@ -1352,8 +1346,8 @@ pub const Context = struct {
     }
 
     fn focusOwnerForId(self: *const Context, id: Id) ?LayerKey {
-        for (self.focus_order.items, 0..) |entry_id, i| {
-            if (entry_id == id) return self.focus_scope_order.items[i].layer_key;
+        for (self.focus_order.items) |*entry| {
+            if (entry.id == id) return entry.layer_key;
         }
         return null;
     }
@@ -2183,15 +2177,11 @@ pub const Context = struct {
         }
     }
 
-    /// Give current-frame scroll records the same root order that the layer emitter uses.
-    /// The parallel key list keeps LayerKey and z/serial details out of the public record.
+    /// Give current-frame scroll records the same root order that the layer emitter uses,
+    /// derived from the layer scope each record was submitted in.
     fn sealScrollAreaRootOrders(self: *Context) void {
-        requireContract(
-            self.scroll_areas_cur.items.len == self.scroll_area_layers_cur.items.len,
-            "scroll area scope metadata is out of sync",
-        );
-        for (self.scroll_areas_cur.items, self.scroll_area_layers_cur.items) |*record, maybe_key| {
-            if (maybe_key) |layer_key| {
+        for (self.scroll_areas_cur.items) |*record| {
+            if (record.layer_key) |layer_key| {
                 record.root_order = self.layerRootOrder(layer_key);
                 if (record.root_order == 0) record.rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
             } else {
@@ -5218,8 +5208,8 @@ test "layer: a modal marker owns shared widget input" {
     try std.testing.expect(layer_first.held);
     try std.testing.expectEqual(layer_id, ctx.focusedId());
     try std.testing.expectEqual(@as(usize, 2), ctx.focus_order.items.len);
-    try std.testing.expect(!ctx.focus_scope_order.items[0].enabled);
-    try std.testing.expect(ctx.focus_scope_order.items[1].enabled);
+    try std.testing.expect(!ctx.focus_order.items[0].enabled);
+    try std.testing.expect(ctx.focus_order.items[1].enabled);
     ctx.endFrame();
 
     // Reverse build order: releasing in the layer still cannot activate the main button.
@@ -5368,6 +5358,43 @@ test "layer: main focus is restored after a modal route is released" {
     try std.testing.expectEqual(main_id, ctx.focusedId());
     _ = ctx.buttonId(main_id, "main", .{});
     ctx.endFrame();
+}
+
+test "layer: a scroll area keeps the layer scope it was submitted in through endFrame" {
+    var ctx = testCtx();
+    defer ctx.deinit();
+    const main_sid: Id = 1411;
+    const layer_sid: Id = 1412;
+    const spec: LayerSpec = .{
+        .key = .{ .value = 1413 },
+        .input = .modal,
+        .placement = .{ .source = .{ .point = .{ .x = 100, .y = 40 } }, .flip = .none },
+    };
+    var main_scroll = Vec2f{ .x = 0, .y = 0 };
+    var layer_scroll = Vec2f{ .x = 0, .y = 0 };
+    const opts = widgets.ScrollAreaOpts{ .content_width = .{ .grow = 1 } };
+
+    ctx.beginFrame(400, 300);
+    ctx.beginScrollArea(main_sid, &main_scroll, opts);
+    ctx.text("main", .{});
+    ctx.endScrollArea();
+    ctx.beginBox(.{ .layer = &spec, .width = .{ .fixed = 100 }, .height = .{ .fixed = 40 } });
+    ctx.beginScrollArea(layer_sid, &layer_scroll, opts);
+    ctx.text("layer", .{});
+    ctx.endScrollArea();
+    ctx.endBox();
+    ctx.endFrame();
+
+    var main_rec: ?ScrollAreaRecord = null;
+    var layer_rec: ?ScrollAreaRecord = null;
+    for (ctx.scroll_areas_cur.items) |rec| {
+        if (rec.id == main_sid) main_rec = rec;
+        if (rec.id == layer_sid) layer_rec = rec;
+    }
+    try std.testing.expect(main_rec.?.layer_key == null);
+    try std.testing.expectEqual(@as(u16, 0), main_rec.?.root_order);
+    try std.testing.expect(layer_rec.?.layer_key.?.eql(spec.key));
+    try std.testing.expect(layer_rec.?.root_order > 0);
 }
 
 test "layer: root order takes precedence over scroll depth and serial" {
@@ -5757,8 +5784,8 @@ test "tooltipBox: subtree does not join the main layout, rect cache, or focus or
     try std.testing.expectEqual(focus_len_hidden, ctx.focus_order.items.len);
     try std.testing.expect(ctx.getNodeRect(ExplicitIdTip.box_id) == null);
     try std.testing.expect(ctx.rect_cache.get(ExplicitIdTip.box_id) == null);
-    for (ctx.focus_order.items) |fid| {
-        try std.testing.expect(fid != ExplicitIdTip.box_id);
+    for (ctx.focus_order.items) |entry| {
+        try std.testing.expect(entry.id != ExplicitIdTip.box_id);
     }
 }
 

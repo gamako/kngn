@@ -2408,9 +2408,8 @@ pub fn endScrollArea(ctx: *Context) void {
         .rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
         .depth = depth,
         .serial = serial,
+        .layer_key = ctx.current_layer_scope.layer_key,
     }) catch @panic("endScrollArea: OOM");
-    ctx.scroll_area_layers_cur.append(ctx.gpa, ctx.current_layer_scope.layer_key) catch
-        @panic("endScrollArea: OOM");
     ctx.endBox(); // viewport
 
     // Horizontal scrollbar (inside leftCol, below viewport)
@@ -6897,7 +6896,7 @@ test "focus: a selectable label joins the Tab order only when asked to" {
     _ = selectableLabelId(&ctx, 2, "nav", .{ .focusable = true });
     ctx.endFrame();
     try std.testing.expectEqual(@as(usize, 1), ctx.focus_order.items.len);
-    try std.testing.expectEqual(@as(Id, 2), ctx.focus_order.items[0]);
+    try std.testing.expectEqual(@as(Id, 2), ctx.focus_order.items[0].id);
 }
 
 test "focus: a pressed widget takes the focus without raising the ring" {
@@ -7082,7 +7081,7 @@ test "beginListboxRow: only the selected row is a Tab stop (roving tab stop)" {
     ctx.endFrame();
 
     try std.testing.expectEqual(@as(usize, 1), ctx.focus_order.items.len);
-    try std.testing.expectEqual(row1, ctx.focus_order.items[0]);
+    try std.testing.expectEqual(row1, ctx.focus_order.items[0].id);
 }
 
 test "beginListboxRow: a click activates and claims the keyboard focus" {

@@ -1332,7 +1332,7 @@ test "table interactive row: selected look, click activate, and pollListNav matc
     _ = build(&ctx, R0);
     ctx.endFrame();
     try std.testing.expectEqual(@as(usize, 1), ctx.focus_order.items.len);
-    try std.testing.expectEqual(R0, ctx.focus_order.items[0]);
+    try std.testing.expectEqual(R0, ctx.focus_order.items[0].id);
 
     const c1 = center(ctx.getNodeRect(R1).?);
     ctx.beginFrame(200, 200);
@@ -1767,8 +1767,8 @@ test "table tab order: interactive row then its focusable cells" {
     ctx.id_stack.pop();
 
     try std.testing.expectEqual(@as(usize, 2), ctx.focus_order.items.len);
-    try std.testing.expectEqual(RID, ctx.focus_order.items[0]);
-    try std.testing.expectEqual(box_id, ctx.focus_order.items[1]);
+    try std.testing.expectEqual(RID, ctx.focus_order.items[0].id);
+    try std.testing.expectEqual(box_id, ctx.focus_order.items[1].id);
 }
 
 test "table no-scroll: header is an ordinary row (no sticky strip)" {
