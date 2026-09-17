@@ -967,7 +967,7 @@ const App = struct {
         self.active_kind = next;
     }
 
-    /// Set zoom and reset the camera to document center (for 0/F).
+    /// Set zoom and put the camera on the document centre (0/F, and after a document replacement).
     fn setZoomCentered(self: *App, z: Zoom) void {
         self.view_zoom = z;
         self.cam_cx = @as(f32, @floatFromInt(self.doc.width)) / 2.0;
@@ -1108,6 +1108,14 @@ const App = struct {
         self.sel_in.discardFloat(self.gpa);
         self.loadPaletteFromDoc();
         self.syncPreviewCanvas();
+        // A view interaction started over the old document must not steer the camera of the
+        // new one on this same frame (pan anchor, minimap drag, queued keypad zoom).
+        self.pan_active = false;
+        self.minimap_drag_active = false;
+        self.pending_zoom_delta = 0;
+        // The zoom stays; the camera moves to the centre of the new document so a document of a
+        // different size is in view instead of where the old one's centre used to be.
+        self.setZoomCentered(self.view_zoom);
     }
 
     /// Content-preserving resize. Sole entry for GUI/action.

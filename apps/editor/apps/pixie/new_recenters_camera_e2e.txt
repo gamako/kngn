@@ -1,0 +1,13 @@
+# pixie: replacing the document recenters the camera on the new document (headless)
+# A 16x16 document created over the default canvas must sit at the view centre, not in a corner.
+step 2
+action new 16 16
+step 1
+digest canvas
+snapshot fb
+assert canvas contains visible_rect=0,0,16,16
+assert canvas cam_cx>7.5
+assert canvas cam_cx<8.5
+assert canvas cam_cy>7.5
+assert canvas cam_cy<8.5
+quit
