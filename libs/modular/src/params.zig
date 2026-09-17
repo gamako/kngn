@@ -642,61 +642,17 @@ fn bindings(comptime k: dyn.ModuleKind) []const Binding {
     return result;
 }
 
-fn descriptorTable(comptime k: dyn.ModuleKind) []const ParamDesc {
-    const result = switch (k) {
-        .vco => &[_]ParamDesc{ vco_bindings[0].desc, vco_bindings[1].desc, vco_bindings[2].desc },
-        .vca => &[_]ParamDesc{vca_bindings[0].desc},
-        .env_gen => &[_]ParamDesc{ env_gen_bindings[0].desc, env_gen_bindings[1].desc, env_gen_bindings[2].desc, env_gen_bindings[3].desc },
-        .vcf => &[_]ParamDesc{ vcf_bindings[0].desc, vcf_bindings[1].desc, vcf_bindings[2].desc, vcf_bindings[3].desc },
-        .mixer => &[_]ParamDesc{
-            mixer_bindings[0].desc,
-            mixer_bindings[1].desc,
-            mixer_bindings[2].desc,
-            mixer_bindings[3].desc,
-            mixer_bindings[4].desc,
-            mixer_bindings[5].desc,
-            mixer_bindings[6].desc,
-            mixer_bindings[7].desc,
-            mixer_bindings[8].desc,
-        },
-        .output => &[_]ParamDesc{ output_bindings[0].desc, output_bindings[1].desc, output_bindings[2].desc },
-        .clock => &[_]ParamDesc{ clock_bindings[0].desc, clock_bindings[1].desc, clock_bindings[2].desc },
-        .clock_divider => &[_]ParamDesc{clock_divider_bindings[0].desc},
-        .euclid => &[_]ParamDesc{ euclid_bindings[0].desc, euclid_bindings[1].desc, euclid_bindings[2].desc },
-        .quantizer => &[_]ParamDesc{ quantizer_bindings[0].desc, quantizer_bindings[1].desc, quantizer_bindings[2].desc, quantizer_bindings[3].desc },
-        .step_seq => &[_]ParamDesc{ step_seq_bindings[0].desc, step_seq_bindings[1].desc, step_seq_bindings[2].desc, step_seq_bindings[3].desc, step_seq_bindings[4].desc, step_seq_bindings[5].desc, step_seq_bindings[6].desc },
-        .lfo => &[_]ParamDesc{ lfo_bindings[0].desc, lfo_bindings[1].desc },
-        .kick => &[_]ParamDesc{ kick_bindings[0].desc, kick_bindings[1].desc, kick_bindings[2].desc, kick_bindings[3].desc, kick_bindings[4].desc, kick_bindings[5].desc, kick_bindings[6].desc, kick_bindings[7].desc, kick_bindings[8].desc, kick_bindings[9].desc },
-        .hat => &[_]ParamDesc{ hat_bindings[0].desc, hat_bindings[1].desc, hat_bindings[2].desc, hat_bindings[3].desc, hat_bindings[4].desc, hat_bindings[5].desc },
-        .perc_env => &[_]ParamDesc{ perc_env_bindings[0].desc, perc_env_bindings[1].desc },
-        .random => &[_]ParamDesc{ random_bindings[0].desc, random_bindings[1].desc },
-        .turing => &[_]ParamDesc{ turing_bindings[0].desc, turing_bindings[1].desc, turing_bindings[2].desc, turing_bindings[3].desc, turing_bindings[4].desc },
-        .clap => &[_]ParamDesc{ clap_bindings[0].desc, clap_bindings[1].desc, clap_bindings[2].desc, clap_bindings[3].desc, clap_bindings[4].desc, clap_bindings[5].desc, clap_bindings[6].desc, clap_bindings[7].desc },
-        .chord_pad => &[_]ParamDesc{ chord_pad_bindings[0].desc, chord_pad_bindings[1].desc, chord_pad_bindings[2].desc, chord_pad_bindings[3].desc, chord_pad_bindings[4].desc, chord_pad_bindings[5].desc, chord_pad_bindings[6].desc, chord_pad_bindings[7].desc, chord_pad_bindings[8].desc },
-        .saturator => &[_]ParamDesc{ saturator_bindings[0].desc, saturator_bindings[1].desc },
-        .bitcrusher => &[_]ParamDesc{ bitcrusher_bindings[0].desc, bitcrusher_bindings[1].desc, bitcrusher_bindings[2].desc },
-        .delay => &[_]ParamDesc{ delay_bindings[0].desc, delay_bindings[1].desc, delay_bindings[2].desc },
-        .reverb => &[_]ParamDesc{ reverb_bindings[0].desc, reverb_bindings[1].desc, reverb_bindings[2].desc },
-        .vinyl => &[_]ParamDesc{ vinyl_bindings[0].desc, vinyl_bindings[1].desc, vinyl_bindings[2].desc, vinyl_bindings[3].desc },
-        .wow_flutter => &[_]ParamDesc{ wow_flutter_bindings[0].desc, wow_flutter_bindings[1].desc, wow_flutter_bindings[2].desc, wow_flutter_bindings[3].desc, wow_flutter_bindings[4].desc, wow_flutter_bindings[5].desc },
-        .sidechain => &[_]ParamDesc{ sidechain_bindings[0].desc, sidechain_bindings[1].desc },
-        .slew => &[_]ParamDesc{ slew_bindings[0].desc, slew_bindings[1].desc },
-        .sample_hold, .comparator, .ring_mod => &[_]ParamDesc{},
-        .logic => &[_]ParamDesc{logic_bindings[0].desc},
-    };
-    const source = comptime bindings(k);
-    comptime {
-        if (source.len != result.len) @compileError("descriptor table and binding table length differ");
-        for (source, 0..) |binding, index| {
-            if (!std.mem.eql(u8, binding.desc.name, result[index].name))
-                @compileError("descriptor table and binding table differ");
-        }
-    }
-    return result;
-}
-
+/// The descriptors of a module kind, in the order its bindings declare them. Derived at
+/// compile time from the binding table, so there is no second list to keep in step with it.
+/// The slice has static lifetime; callers must not rely on pointer identity between calls.
 pub fn descriptors(comptime k: dyn.ModuleKind) []const ParamDesc {
-    return descriptorTable(k);
+    const source = comptime bindings(k);
+    const table = comptime blk: {
+        var out: [source.len]ParamDesc = undefined;
+        for (source, 0..) |binding, i| out[i] = binding.desc;
+        break :blk out;
+    };
+    return &table;
 }
 
 fn checkedHandle(graph: *const dyn.DynGraph, h: dyn.Handle) Error!void {
@@ -782,6 +738,53 @@ pub fn validateParam(kind: dyn.ModuleKind, name: []const u8, value: ParamValue) 
     return switch (kind) {
         inline else => |comptime_kind| validateForKind(comptime_kind, name, value),
     };
+}
+
+/// The descriptor names of every module kind, in binding order. This is the reference the
+/// derived table is checked against; a new kind or parameter is added here deliberately.
+fn expectedDescriptorNames(comptime k: dyn.ModuleKind) []const []const u8 {
+    return switch (k) {
+        .vco => &.{ "base_hz", "waveform", "antialias" },
+        .vca => &.{"gain"},
+        .env_gen => &.{ "env.attack", "env.decay", "env.sustain", "env.release" },
+        .vcf => &.{ "cutoff", "resonance", "mode", "mod_octaves" },
+        .mixer => &.{ "gain", "in0_gain", "in1_gain", "in2_gain", "in3_gain", "in0_mute", "in1_mute", "in2_mute", "in3_mute" },
+        .output => &.{ "gain", "pan", "soft_clip" },
+        .clock => &.{ "bpm", "ppqn", "swing" },
+        .clock_divider => &.{"div"},
+        .euclid => &.{ "steps", "pulses", "rotation" },
+        .quantizer => &.{ "scale", "root_semitone", "octaves", "input_cv" },
+        .step_seq => &.{ "scale", "root_semitone", "octaves", "glide_rate", "evolve", "lock", "density" },
+        .lfo => &.{ "rate_hz", "waveform" },
+        .kick => &.{ "base_hz", "start_hz", "pitch_decay", "amp_decay", "body_gain", "drive", "click_gain", "click_decay", "click_cutoff", "gain" },
+        .hat => &.{ "decay", "brightness", "hp_cutoff", "bp_cutoff", "bp_q", "gain" },
+        .perc_env => &.{ "decay", "peak" },
+        .random => &.{ "min", "max" },
+        .turing => &.{ "bits", "anchor_register", "lock", "anchor_period", "anchor_return_prob" },
+        .clap => &.{ "gain", "tone_hz", "tone_gain", "decay", "spread_ms", "hp_cutoff", "bp_cutoff", "bp_q" },
+        .chord_pad => &.{ "base_hz", "detune", "warmth", "cutoff", "cutoff_mod_oct", "level_mod_depth", "attack", "release", "gain" },
+        .saturator => &.{ "drive", "post_gain" },
+        .bitcrusher => &.{ "bc.bit_depth", "bc.hold_samples", "bc.wet" },
+        .delay => &.{ "delay_ms", "feedback", "wet" },
+        .reverb => &.{ "decay", "damping", "wet" },
+        .vinyl => &.{ "vn.hiss_gain", "vn.crackle_gain", "vn.crackle_prob", "vn.decay" },
+        .wow_flutter => &.{ "base_delay_ms", "wow_depth_ms", "flutter_depth_ms", "wow_rate_hz", "flutter_rate_hz", "wet" },
+        .sidechain => &.{ "amount", "release" },
+        .slew => &.{ "rise", "fall" },
+        .sample_hold => &.{},
+        .comparator => &.{},
+        .ring_mod => &.{},
+        .logic => &.{"op"},
+    };
+}
+
+test "params: descriptors follow the binding order for every module kind" {
+    inline for (std.enums.values(dyn.ModuleKind)) |kind| {
+        const expected = expectedDescriptorNames(kind);
+        const actual = descriptors(kind);
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |name, desc| try std.testing.expectEqualStrings(name, desc.name);
+    }
 }
 
 test "params: every ModuleKind has valid, unique descriptors" {
