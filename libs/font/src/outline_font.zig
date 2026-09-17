@@ -4078,10 +4078,7 @@ test "OutlineFontFamily: dense table allocates once and steady state does not al
     try testing.expectEqual(failing_init.allocated_bytes, failing_init.freed_bytes);
 
     var failing = std.testing.FailingAllocator.init(a, .{});
-    const init_start = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
     var family = try OutlineFontFamily.init(failing.allocator(), data);
-    const init_ns: u64 = @intCast(init_start.untilNow(std.testing.io).raw.nanoseconds);
-    std.debug.print("font family dense init: {d} ns\n", .{init_ns});
     defer family.deinit();
     try testing.expectEqual(@as(usize, 1), failing.alloc_index);
     try testing.expectEqual(@as(usize, 0x10000) * @sizeOf(u16), failing.allocated_bytes);

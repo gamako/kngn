@@ -1097,8 +1097,6 @@ test "params: validateParam agrees with setParam for all kinds/descriptors" {
     }
     // Lower bound on combination count (may change as descriptors grow/shrink, but must not be 0)
     try std.testing.expect(comparisons > 100);
-    // Fixed log of the count for test reports (repro on failure)
-    std.debug.print("validateParam/setParam comparisons={d}\n", .{comparisons});
 }
 
 test "params: dirty-gated coefficient updates observe source fields on the next block" {

@@ -2536,8 +2536,8 @@ pub fn build(b: *std.Build) void {
     test_gui_step.dependOn(&run_gui_test.step);
     test_gui_step.dependOn(&run_layout_sanity_test.step);
 
-    // test-gui-leak: measure PerIdStateStore unique-ID monotonic growth
-    // (do not change libs/gui. Assert entry count for regression; print allocator bytes for notes)
+    // test-gui-leak: PerIdStateStore stays under its caps across 30,000 unique ids, and Context.deinit
+    // releases everything it allocated.
     const gui_leak_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/gui_leak.zig"),
         .target = target,
@@ -2546,8 +2546,6 @@ pub fn build(b: *std.Build) void {
     gui_leak_test_mod.addImport("gui", gui_test_root);
     const gui_leak_test = b.addTest(.{ .root_module = gui_leak_test_mod });
     const run_gui_leak_test = b.addRunArtifact(gui_leak_test);
-    // Always show measurement lines (easier with --summary all)
-    run_gui_leak_test.has_side_effects = true;
     const test_gui_leak_step = b.step("test-gui-leak", "Run GUI PerIdStateStore leak measurement");
     test_gui_leak_step.dependOn(&run_gui_leak_test.step);
 

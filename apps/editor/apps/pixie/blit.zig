@@ -678,7 +678,6 @@ test "blitCanvasZoomZ: shrink 1/2·1/3·1/4 × odd sizes × clip edges bit-ident
         }
     }
     try testing.expect(cases == sizes.len * dens.len * positions.len);
-    std.debug.print("blit shrink bit-match cases: {d}\n", .{cases});
 }
 
 test "drawCheckerboard: bit-identical to legacy per-pixel reference (cell edges, partial clip, negative coords)" {
