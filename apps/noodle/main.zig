@@ -358,6 +358,14 @@ const PAL_COLS_MAX: usize = 10;
 const PAL_BG = gui.Color.rgba(0x2C, 0x32, 0x3C, 0xFF);
 const PAL_BG_HOVER = gui.Color.rgba(0x3A, 0x44, 0x52, 0xFF);
 const PENDING_COL = gui.Color.rgba(0xC0, 0xC0, 0xC0, 0xFF);
+
+/// How long a status message stays on screen after it is set.
+const STATUS_MSG_DURATION: f64 = 3.0;
+const STATUS_MSG_BG = gui.Color.rgba(0x3A, 0x1E, 0x1E, 0xE0);
+const STATUS_MSG_COL = gui.Color.rgba(0xFF, 0xC8, 0xC0, 0xFF);
+/// Gap between the message box and the visualisation strip above which it sits.
+const STATUS_MSG_MARGIN: i32 = 8;
+const STATUS_MSG_PAD: i32 = 6;
 const MAX_PARAM_EDITS: usize = patchmod.MAX_PARAM_OVERRIDES;
 
 // ── File menu ──────────────────────────────────────────────────────────────
@@ -676,6 +684,38 @@ const App = struct {
     pending_menu_op: ?MenuFileOp = null,
     menu_last_op: ?MenuFileOp = null,
     running: bool = true,
+
+    /// Transient message for the operator: what a file operation did, or why it failed.
+    /// A menu-driven save or load reports through here, because its caller has no other
+    /// way to reach the screen.
+    status_msg_buf: [128]u8 = undefined,
+    status_msg_len: usize = 0,
+    status_msg_until: f64 = 0,
+
+    /// Show `fmt` for `STATUS_MSG_DURATION` seconds. `bufPrint` writes part of the buffer before
+    /// reporting that the text does not fit, so the overflow case says so rather than handing back
+    /// a buffer whose tail is the previous message.
+    fn setStatusMsg(self: *App, comptime fmt: []const u8, args: anytype) void {
+        const msg = std.fmt.bufPrint(&self.status_msg_buf, fmt, args) catch blk: {
+            const overflow = "(message too long)";
+            @memcpy(self.status_msg_buf[0..overflow.len], overflow);
+            break :blk self.status_msg_buf[0..overflow.len];
+        };
+        self.status_msg_len = msg.len;
+        self.status_msg_until = platform.getTime() + STATUS_MSG_DURATION;
+    }
+
+    /// The message to draw, or null once it has expired or none was set. Clearing the length on
+    /// expiry is what makes the check free afterwards: the clock is not read again until the next
+    /// message.
+    fn statusMsg(self: *App) ?[]const u8 {
+        if (self.status_msg_len == 0) return null;
+        if (platform.getTime() >= self.status_msg_until) {
+            self.status_msg_len = 0;
+            return null;
+        }
+        return self.status_msg_buf[0..self.status_msg_len];
+    }
 
     /// GUI-fallback menu row height. When native is on, defer to the OS menu bar (0).
     fn menuTopH(self: *const App) f32 {
@@ -1315,6 +1355,18 @@ const App = struct {
         return std.fmt.allocPrint(gpa, "{s}.noodle", .{path});
     }
 
+    /// What to do with an error from the dialog itself. `DialogPending` is the asynchronous picker
+    /// (wasm) saying "not yet", so the operation goes back on the queue instead of being dropped;
+    /// `runPendingMenuFileOp` has already taken it off. Anything else is a real failure and is
+    /// reported, including the `DialogFailed` a display-less run gets.
+    fn reportDialogError(self: *App, op: MenuFileOp, comptime verb: []const u8, err: anyerror) void {
+        if (err == error.DialogPending) {
+            self.pending_menu_op = op;
+            return;
+        }
+        self.setStatusMsg(verb ++ " dialog failed: {s}", .{@errorName(err)});
+    }
+
     /// Run pending File ops at a safe point after framebuffer unlock (dialogs forbidden while locked).
     fn runPendingMenuFileOp(self: *App) void {
         const op = self.pending_menu_op orelse return;
@@ -1325,19 +1377,25 @@ const App = struct {
                 const maybe = platform.saveFileDialog(gpa, self.io, .{
                     .default_name = "untitled.noodle",
                     .allowed_ext = "noodle",
-                }) catch return; // Ignore DialogFailed (headless) etc. and keep RT running
-                const path = maybe orelse return;
+                }) catch |err| return self.reportDialogError(op, "Save", err);
+                const path = maybe orelse return; // Cancelled: a null, not a failure
                 defer gpa.free(path);
-                const final_path = ensureKngnExt(gpa, path) catch return;
+                const final_path = ensureKngnExt(gpa, path) catch |err| {
+                    self.setStatusMsg("Save failed: {s}", .{@errorName(err)});
+                    return;
+                };
                 defer gpa.free(final_path);
+                // actionSaveProjectFile reports its own failure through the status message.
                 actionSaveProjectFile(self, final_path) catch {};
             },
             .open_project => {
-                const maybe = platform.openFileDialog(gpa, self.io, .{ .allowed_ext = "noodle" }) catch return;
-                const path = maybe orelse return;
+                const maybe = platform.openFileDialog(gpa, self.io, .{ .allowed_ext = "noodle" }) catch |err|
+                    return self.reportDialogError(op, "Open", err);
+                const path = maybe orelse return; // Cancelled: a null, not a failure
                 defer gpa.free(path);
                 // Same path as actionLoadProject (args = path).
                 var buf: [256]u8 = undefined;
+                // actionLoadProject reports its own failure through the status message.
                 _ = actionLoadProject(self, path, &buf) catch {};
             },
         }
@@ -1646,6 +1704,63 @@ fn drawFrame(app: *App, dl: *gui.DrawList) void {
             dl.text(.{ .x = rect.x + 6, .y = text_y }, paletteLabel(PALETTE[btn.kind_index]), TITLE_COL) catch {};
         }
     }
+
+    drawStatusMsg(app, dl);
+}
+
+/// Draw the transient status message at the bottom of the canvas viewport, on the DrawList layer.
+///
+/// It does not go in the retained menu row: that row only exists while the GUI-fallback menu is up
+/// (`menuTopH` is 0 under the native menu), so a message placed there would be invisible on a
+/// platform with an OS menu bar.
+///
+/// The position is relative to `canvas_rect`, not to the framebuffer: the retained PanelHost draws
+/// over this layer afterwards, so anything at the screen edge ends up behind a panel. The module
+/// palette anchors the same way. Draws nothing while no message is showing.
+fn drawStatusMsg(app: *App, dl: *gui.DrawList) void {
+    const msg = app.statusMsg() orelse return;
+    const font = app.gui_ctx.font;
+    const text_h = gui.fontInkHeight(font);
+    const box_h: i32 = text_h + STATUS_MSG_PAD * 2;
+    const y = safeI32(app.canvas_rect.y + app.canvasH()) - STATUS_MSG_MARGIN - box_h;
+    if (y < safeI32(app.canvas_rect.y)) return; // Viewport too short to hold the box; draw nothing
+
+    // The viewport bounds the box, because anything past its right edge is covered by the
+    // Inspector panel drawn afterwards.
+    const avail_w = safeI32(app.canvasW()) - STATUS_MSG_MARGIN * 2;
+    if (avail_w <= STATUS_MSG_PAD * 2) return;
+    const shown = fitText(font, msg, avail_w - STATUS_MSG_PAD * 2);
+    if (shown.len == 0) return;
+    const box_w: i32 = @as(i32, @intCast(font.measure(shown))) + STATUS_MSG_PAD * 2;
+
+    const rect = gui.Rect{
+        .x = safeI32(app.canvas_rect.x) + STATUS_MSG_MARGIN,
+        .y = y,
+        .w = @intCast(box_w),
+        .h = @intCast(box_h),
+    };
+    dl.rectFilled(rect, STATUS_MSG_BG) catch {};
+    dl.rectOutline(rect, BORDER_COL, 1) catch {};
+    dl.text(
+        .{ .x = rect.x + STATUS_MSG_PAD, .y = gui.centeredTextY(rect.y, box_h, text_h) },
+        shown,
+        STATUS_MSG_COL,
+    ) catch {};
+}
+
+/// The longest prefix of `msg` that draws within `max_w`, cut on a UTF-8 boundary.
+///
+/// Walks back a codepoint at a time rather than measuring a prefix table: the string is one short
+/// line and the walk only runs while a message is up and too wide for the viewport.
+fn fitText(font: gui.Font, msg: []const u8, max_w: i32) []const u8 {
+    if (max_w <= 0) return msg[0..0];
+    var end = msg.len;
+    while (end > 0) {
+        if (@as(i32, @intCast(font.measure(msg[0..end]))) <= max_w) return msg[0..end];
+        end -= 1;
+        while (end > 0 and (msg[end] & 0xC0) == 0x80) end -= 1;
+    }
+    return msg[0..0];
 }
 
 /// Absolute screen position of the origin port (null if the node is gone). For pending-cable drawing.
@@ -5229,7 +5344,16 @@ fn buildEncodeInput(
     };
 }
 
+/// Save the project, reporting a failure on screen before handing the error back.
+/// Every save reaches the file through here, so this is the one place that has to report.
 fn actionSaveProjectFile(app: *App, path: []const u8) !void {
+    return saveProjectFileInner(app, path) catch |err| {
+        app.setStatusMsg("Save failed: {s}", .{@errorName(err)});
+        return err;
+    };
+}
+
+fn saveProjectFileInner(app: *App, path: []const u8) !void {
     var node_buf: [MAX_MODULES]project_io.NodeEntry = undefined;
     var edge_buf: [MAX_EDGES]project_io.EdgeEntry = undefined;
     var nprm_buf: [MAX_MODULES]project_io.NodeParamRecord = undefined;
@@ -7395,7 +7519,17 @@ fn actionSaveProject(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]co
 }
 
 /// `load_project <path>`: auto-detect KNGN or legacy MDLP/MPRJ/PTCG. local_only; not recorded.
+/// Load a project, reporting a failure on screen before handing the error back.
+/// Wraps the whole operation rather than the decode alone, so a file that parses but cannot be
+/// applied reports too. A caller that only discards the error still leaves the operator informed.
 fn actionLoadProject(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]const u8 {
+    return loadProjectInner(ctx, args, buf) catch |err| {
+        actionApp(ctx).setStatusMsg("Open failed: {s}", .{@errorName(err)});
+        return err;
+    };
+}
+
+fn loadProjectInner(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]const u8 {
     const app = actionApp(ctx);
     const path = try gen_actions.parsePath(args);
     const gpa = std.heap.c_allocator;
