@@ -1,7 +1,7 @@
 // Shared font abstraction (libs/font).
 //
-// All font implementations (comptime bitmap / runtime BDF / OutlineFont(TTF/OTF) /
-// BMFont) satisfy a single `Font` vtable interface plus a coverage(α)-based
+// All font implementations (comptime bitmap / runtime BDF / OutlineFont(TTF/OTF))
+// satisfy a single `Font` vtable interface plus a coverage(α)-based
 // shared draw path. gui talks to fonts through this interface.
 //
 // pixel/geom primitives (Rect/Vec2/RenderTarget/Color) are canonically defined here;
@@ -110,7 +110,7 @@ pub fn clipCoverage(target: RenderTarget, dst_x: i32, dst_y: i32, w: u32, h: u32
 }
 
 /// α-blend a w×h coverage buffer (row-major, 0-255) starting at (dst_x,dst_y).
-/// For OutlineFont / BMFont glyph drawing.
+/// For OutlineFont glyph drawing.
 /// Hot path every frame (text draw): clip once via clipCoverage outside the loop;
 /// the inner loop is unchecked (eliminates plotCoverage's 5 per-pixel clip compares).
 /// The four-pixel path delegates coverage scaling and compositing to pixelops; the scalar tail

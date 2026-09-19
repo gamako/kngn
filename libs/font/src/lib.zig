@@ -1,5 +1,5 @@
 // libs/font: canonical shared font abstraction plus pixel/geom primitives.
-// gui and future OutlineFont/BMFont use this module (`@import("font")`).
+// gui and OutlineFont use this module (`@import("font")`).
 
 pub const geom = @import("geom.zig");
 pub const color = @import("color.zig");
@@ -13,7 +13,6 @@ pub const raster = @import("raster.zig");
 pub const charstring = @import("charstring.zig");
 pub const cff = @import("cff.zig");
 pub const outline_font = @import("outline_font.zig");
-pub const bmfont = @import("bmfont.zig");
 pub const sbix = @import("sbix.zig");
 pub const fvar = @import("fvar.zig");
 pub const avar = @import("avar.zig");
@@ -62,7 +61,6 @@ pub const OutlineFontFamily = outline_font.OutlineFontFamily;
 pub const GlyphKey = outline_font.GlyphKey;
 pub const GlyphCoverageCache = outline_font.GlyphCoverageCache;
 pub const CachedGlyph = outline_font.CachedGlyph;
-pub const BMFont = bmfont.BMFont;
 
 // sbix (embedded color bitmap) table parser
 pub const Sbix = sbix.Sbix;
@@ -80,7 +78,6 @@ test {
     _ = charstring;
     _ = cff;
     _ = outline_font;
-    _ = bmfont;
     _ = sbix;
     _ = fvar;
     _ = avar;

@@ -2680,13 +2680,13 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // libs/font tests (geom / color / Font IF + coverage draw path + BMFont)
+    // libs/font tests (geom / color / Font IF + coverage draw path)
     const font_test_mod = b.createModule(.{
         .root_source_file = b.path("libs/font/src/lib.zig"),
         .target = target,
         .optimize = optimize,
     });
-    font_test_mod.addImport("png", shared_modules.png.mod); // used by bmfont.zig
+    font_test_mod.addImport("png", shared_modules.png.mod); // used by outline_font.zig (sbix color bitmap glyphs)
     font_test_mod.addImport("pixelops", shared_modules.pixelops.mod); // used by color.zig
     font_test_mod.addImport("vector", shared_modules.vector.mod); // outline coverage rasterizer
     const font_test = b.addTest(.{ .root_module = font_test_mod });
@@ -3921,7 +3921,7 @@ const SharedModules = struct {
         }) };
 
         // libs/font: shared font abstraction + canonical pixel/geom primitives (below gui)
-        // BMFont loader (bmfont.zig) depends on png to decode the PNG atlas.
+        // OutlineFont decodes sbix color bitmap glyphs, which are stored as PNG.
         // External public module. dep.module("font"). Depends on png.
         const font: TaggedModule = .{ .layer = .lib, .name = "font", .mod = if (is_wasm)
             b.createModule(.{ .root_source_file = b.path("libs/font/src/lib.zig") })
