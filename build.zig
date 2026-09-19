@@ -2787,19 +2787,7 @@ pub fn build(b: *std.Build) void {
     const run_modular_wav_test = b.addRunArtifact(modular_wav_test);
     test_app_modular_step.dependOn(&run_modular_wav_test.step);
 
-    // apps/noodle scalar params + grid/303 pattern serialize. std + serde only;
-    // no App/kit/modular (PatternPayload is a plain struct; main.zig converts to/from PatternCommand).
-    const modular_pattern_io_test_mod = b.createModule(.{
-        .root_source_file = b.path("apps/noodle/pattern_io.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    modular_pattern_io_test_mod.addImport("serde", shared_modules.serde.mod);
-    const modular_pattern_io_test = b.addTest(.{ .root_module = modular_pattern_io_test_mod });
-    const run_modular_pattern_io_test = b.addRunArtifact(modular_pattern_io_test);
-    test_app_modular_step.dependOn(&run_modular_pattern_io_test.step);
-
-    // apps/noodle integrated project serialize (KNGN). serde + modular (graph_io) + group/pattern_io.
+    // apps/noodle project file (NDL1). serde + modular (graph_io) + group/pattern_io.
     const modular_project_io_test_mod = b.createModule(.{
         .root_source_file = b.path("apps/noodle/project_io.zig"),
         .target = target,
@@ -2884,14 +2872,13 @@ pub fn build(b: *std.Build) void {
     const run_patch_actions_test = b.addRunArtifact(patch_actions_test);
     test_patch_step.dependOn(&run_patch_actions_test.step);
 
-    // apps/noodle node/edge topology serialize. std + serde + modular (ModuleKind
-    // single source) only; no App/kit/canvas.
+    // apps/noodle node/edge topology: identity, entry layout, stable export. std + modular
+    // (ModuleKind single source) only; no App/kit/canvas.
     const patch_graph_io_test_mod = b.createModule(.{
         .root_source_file = b.path("apps/noodle/graph_io.zig"),
         .target = target,
         .optimize = optimize,
     });
-    patch_graph_io_test_mod.addImport("serde", shared_modules.serde.mod);
     patch_graph_io_test_mod.addImport("modular", shared_modules.modular.mod);
     const patch_graph_io_test = b.addTest(.{ .root_module = patch_graph_io_test_mod });
     const run_patch_graph_io_test = b.addRunArtifact(patch_graph_io_test);
@@ -4377,7 +4364,7 @@ fn addNoodleExe(
     link(root, common.modular); // Dynamic graph engine (dsp-only dependency; also referenced by macro.zig)
     link(root, common.spectrogram); // Signal visualization (master scope/spectrogram/level meter)
     link(root, common.scope);
-    link(root, common.serde); // graph_io.zig (serialize: versioned-container serialization of node/edge topology)
+    link(root, common.serde); // project_io.zig (the project file is a versioned serde container)
     // pixelops is re-exported via kit (kit.pixelops); no direct apps → pixelops link.
     linkAppException(root, common.synth, "apps/noodle/lofi.zig uses the generative layer directly (SampleTap / AtomicF32)");
     linkAppException(root, common.dsp, "apps/noodle/lofi.zig uses the generative layer directly (FFT band energy checks)");

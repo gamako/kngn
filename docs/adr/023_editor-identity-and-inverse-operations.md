@@ -154,7 +154,7 @@ Not conforming, and the work is real. Broken into the pieces that can land separ
 
 | Step | Scope | Risk |
 |---|---|---|
-| Give `Frame` a stable id | A `FrameId` plus a counter on `Document`; the frame list gains a field | Low. **There is a worked precedent**: `LayerId` was added to the `LAYR` chunk in schema v3, and the loader assigns ids deterministically to older files that lack them. A `FrameId` in `FRAM` is the same change at schema v5, with v4 files getting ids on load the same way |
+| Give `Frame` a stable id | A `FrameId` plus a counter on `Document`; the frame list gains a field | Low. **There is a worked precedent for the shape**: `LayerId` is a `u64` carried in the `LAYR` chunk, allocated by `Document` and never reused. A `FrameId` in `FRAM` is the same field at the next schema. What the precedent no longer offers is a migration: the reader accepts one schema and refuses the rest, so a `FrameId` arrives by bumping the schema, and a document written before it does not open. See the 2026-09-19 revision note |
 | Move undo payloads from position to id | Around 110 references in `document.zig` and 33 in the Op codec; every `Op` variant that names `layer_idx` or `frame_idx` | **The largest piece.** Mechanical but wide, and each variant needs its own resolution point (id to current index) at apply time |
 | Widen `canRevertByHandle` | Drop the "paint only" restriction once liveness is an id lookup | Moderate. This is the payoff, and it is also where a mistake is most visible to a user |
 | Op codec version | The entry version bumps; an older record is rejected by the reader | Low, and it is why the version field exists. The cost of rejecting one is losing stored history for that document, not corrupting it |
@@ -199,3 +199,14 @@ already exist.
 - The document-content binding in ADR-022 remains necessary while position references exist.
   It is not made redundant by this contract — it guards against a changed file, not against
   a stale index — but the class of problems it has to guard against shrinks.
+
+## Revision history
+
+- 2026-09-19 The document reader stopped accepting older schemas: `document_io` reads the one
+  schema it writes and refuses every other number with `error.UnsupportedSchemaVersion`. The
+  migration step above had pointed at the loader that filled in `LayerId` for files written
+  before it existed, and that loader is gone. The contract in this record is unchanged — ids
+  are still allocated by `Document`, still never reused, and operations still resolve them at
+  apply time. What changed is the cost of adding the next one: a new id field means a new
+  schema and a document written before it no longer opens, rather than a fallback that fills
+  the field in on load.

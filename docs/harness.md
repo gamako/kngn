@@ -669,8 +669,8 @@ for a shared command unit across undo and networking.
   `overlay_clear` (the retained AI overlay; ephemeral, not recorded — see
   "Retained AI overlay" above). The palette actions are
   document state (the `.pix` PLTE chunk, and part of a netsync SYNC), so a local change
-  during a session is rejected. **`.pix` compatibility** is backward only: a v4 reader
-  reads v2 and v3 (a v3 reader rejects schema > 3, so an older reader cannot read v4).
+  during a session is rejected. **A `.pix` carrying any schema but the current one is
+  refused** with `error.UnsupportedSchemaVersion` rather than read.
   Every action goes through the same `App.do*` methods as the UI and the keyboard, so
   the undo path matches (what `action stroke` drew can be undone with
   `inject key_down Z cmd`). The implementation is

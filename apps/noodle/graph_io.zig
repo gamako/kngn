@@ -1,33 +1,26 @@
-//! apps/noodle: serialization of the DynGraph node/edge topology (legacy PTCG format).
+//! apps/noodle: the DynGraph node/edge topology — its stable identity, its on-disk entry layout,
+//! and the canonical topology export.
 //!
-//! On top of libs/serde's versioned container, lay NODE chunk × N (node = kind + world coordinates) and
-//! EDGE chunk × M (connections) repeatedly (the same convention `document_io.zig` in `libs/paint` uses to repeat LAYR chunk
-//! once per layer — laying a variable number of small chunks under a repeated tag).
+//! `project_io.zig` owns the project file and writes the NODE/EDGE chunks itself; this module owns
+//! what goes *in* them (`NodeEntry` / `EdgeEntry`) plus `NodeId` and the stable topology export
+//! that a harness digest and a netsync peer compare against.
 //!
-//! The canonical project save path is `project_io.zig` (KNGN). This file maintains the legacy PTCG
-//! reader/encoder (fixture and conversion from the unified reader) and remains the single source for NODE/EDGE layout.
-//! New save paths should use the KNGN writer; do not call the PTCG writer from a new save path.
-//!
-//! **ModuleKind compatibility**: the enum ordinal is part of the persisted format. New ModuleKind values must be
-//! appended only at the end of the enum. Reordering, removing, or renaming existing tags is forbidden. Unknown ordinals are
-//! skipped per NODE (the corresponding EDGE is naturally excluded by the missing mapping on load).
+//! **ModuleKind ordinals**: `NodeEntry.kind` is persisted as the enum ordinal, so new ModuleKind values must be
+//! appended only at the end of the enum. Reordering, removing, or renaming existing tags is forbidden. How a reader
+//! treats an ordinal it lacks is `project_io.zig`'s contract.
 //!
 //! **Scope**: covers only raw nodes (`DynGraph.add/removeModule/connect/disconnect`).
-//! Macro (DrumMachine/BassMachine) folding info (`group.Ledger`) is out of scope
-//! (the existing action set only provides "raw node" operations — `add_node`/`remove_node`/`connect`/`disconnect` —
-//! matching that same scope. After load, the original macro's members are restored as unfolded raw nodes).
-//! Master output (`DynGraph.setOutput`) is also out of scope (there is no `set_output` action; it currently exists only in the
-//! default startup patch. If it becomes an action later, add an OUTP chunk to this file).
+//! Macro (DrumMachine/BassMachine) folding (`group.Ledger`) and the master output (`DynGraph.setOutput`) are not
+//! described here; the project file carries them in its own LEDG and GENR chunks (`project_io.zig`).
 //!
 //! **Avoiding circular imports**: does not import `App`/`Handle`/`Vec2f` (concrete types from apps/noodle/main.zig and
 //! canvas.zig). Depends only on `modular` (the single source for `ModuleKind`) (since main.zig already directly imports it
 //! as a "flowing lib, app_direct_ok", this file is self-contained with the same dependency it uses).
 //!
-//! Hot-path declaration: encode/decode/save/load run **only on events** (once per `save_graph`/`load_graph` action
-//! invocation). Never touches the RT path (`DynGraph.processBlock`).
+//! Hot-path declaration: everything here runs **only on events** (a save, a load, a digest, a netsync snapshot).
+//! Never touches the RT path (`DynGraph.processBlock`).
 
 const std = @import("std");
-const serde = @import("serde");
 const modular = @import("modular");
 
 pub const Handle = u16;
@@ -105,7 +98,8 @@ pub fn canonicalizeStableGraph(
     return .{ .nodes = n_out, .edges = e_out, .output_id = output_id };
 }
 
-/// Deterministically assigns NodeId from the legacy NodeEntry order (appearance order) (schema 1 / PTCG fallback).
+/// Deterministically assigns NodeId by NodeEntry appearance order, for a graph that arrives
+/// without stored ids (the startup patch).
 /// The returned ids[i] correspond to nodes[i]. next = max+1 (1 if empty).
 pub fn assignFallbackNodeIds(nodes: []const NodeEntry, ids_out: []NodeId) u64 {
     std.debug.assert(ids_out.len >= nodes.len);
@@ -196,13 +190,6 @@ pub fn formatStableTopologyInto(
     return .{ .len = off, .truncated = truncated };
 }
 
-/// Little-endian u32 for 'PTCG' (patch graph). Passed to serde's expected_magic.
-pub const magic: u32 = @as(u32, 'P') | (@as(u32, 'T') << 8) | (@as(u32, 'C') << 16) | (@as(u32, 'G') << 24);
-pub const schema_version: u16 = 1;
-
-const TAG_NODE: [4]u8 = "NODE".*;
-const TAG_EDGE: [4]u8 = "EDGE".*;
-
 // NODE payload layout (little-endian, fixed 11B): handle u16 | kind u8(ModuleKind ordinal) | x f32 | y f32
 const NODE_SIZE: usize = 11;
 // EDGE payload layout (fixed 6B): src_handle u16 | src_out u8 | dst_handle u16 | dst_in u8
@@ -211,255 +198,9 @@ const EDGE_SIZE: usize = 6;
 pub const NodeEntry = struct { handle: Handle, kind: ModuleKind, x: f32, y: f32 };
 pub const EdgeEntry = struct { src_handle: Handle, src_out: u8, dst_handle: Handle, dst_in: u8 };
 
-pub const DecodeError = error{
-    UnsupportedSchemaVersion,
-    CorruptNode,
-    CorruptEdge,
-};
-
-fn packNode(n: NodeEntry, out: *[NODE_SIZE]u8) void {
-    std.mem.writeInt(u16, out[0..2], n.handle, .little);
-    out[2] = @intFromEnum(n.kind);
-    std.mem.writeInt(u32, out[3..7], @bitCast(n.x), .little);
-    std.mem.writeInt(u32, out[7..11], @bitCast(n.y), .little);
-}
-
-fn packEdge(e: EdgeEntry, out: *[EDGE_SIZE]u8) void {
-    std.mem.writeInt(u16, out[0..2], e.src_handle, .little);
-    out[2] = e.src_out;
-    std.mem.writeInt(u16, out[3..5], e.dst_handle, .little);
-    out[5] = e.dst_in;
-}
-
-/// `ModuleKind` is an exhaustive enum, so `@enumFromInt` triggers safety-checked illegal
-/// behavior (panic) on out-of-range values. Hand-write the `std.meta.intToEnum` equivalent and check the value against
-/// declared tag values before calling `@enumFromInt` (forward compatible: unknown kind ordinals return null and the caller skips them).
-fn moduleKindFromU8(v: u8) ?ModuleKind {
-    inline for (@typeInfo(ModuleKind).@"enum".fields) |f| {
-        if (f.value == v) return @enumFromInt(v);
-    }
-    return null;
-}
-
-/// Assembles nodes/edges into a NODE×N/EDGE×M container (caller frees).
-pub fn encodeGraph(gpa: std.mem.Allocator, nodes: []const NodeEntry, edges: []const EdgeEntry) ![]u8 {
-    var w = try serde.Writer.init(gpa, magic, schema_version);
-    errdefer w.deinit();
-
-    for (nodes) |n| {
-        var buf: [NODE_SIZE]u8 = undefined;
-        packNode(n, &buf);
-        try w.addChunk(TAG_NODE, &buf);
-    }
-    for (edges) |e| {
-        var buf: [EDGE_SIZE]u8 = undefined;
-        packEdge(e, &buf);
-        try w.addChunk(TAG_EDGE, &buf);
-    }
-    return w.finish();
-}
-
-pub const DecodedGraph = struct {
-    nodes: []NodeEntry, // gpa-allocated (caller frees)
-    edges: []EdgeEntry, // gpa-allocated (caller frees)
-
-    pub fn deinit(self: *DecodedGraph, gpa: std.mem.Allocator) void {
-        gpa.free(self.nodes);
-        gpa.free(self.edges);
-    }
-};
-
-/// Restores nodes/edges from a byte slice. **NODE entries with an unknown `ModuleKind` (future schema extension) are
-/// skipped** (forward compatible; EDGE entries referencing that handle are naturally ignored by main.zig's load
-/// logic as "no matching new handle found").
-pub fn decodeGraph(gpa: std.mem.Allocator, bytes: []const u8) !DecodedGraph {
-    const container = try serde.Container.parse(bytes, magic);
-    if (container.schemaVersion() > schema_version) return error.UnsupportedSchemaVersion;
-
-    var nodes: std.ArrayList(NodeEntry) = .empty;
-    errdefer nodes.deinit(gpa);
-    var edges: std.ArrayList(EdgeEntry) = .empty;
-    errdefer edges.deinit(gpa);
-
-    var it = container.iterator();
-    while (it.next()) |chunk| {
-        if (std.mem.eql(u8, &chunk.tag, &TAG_NODE)) {
-            if (chunk.payload.len != NODE_SIZE) return error.CorruptNode;
-            const handle = std.mem.readInt(u16, chunk.payload[0..2], .little);
-            const kind = moduleKindFromU8(chunk.payload[2]) orelse continue; // Unknown kind: skip
-            const x: f32 = @bitCast(std.mem.readInt(u32, chunk.payload[3..7], .little));
-            const y: f32 = @bitCast(std.mem.readInt(u32, chunk.payload[7..11], .little));
-            try nodes.append(gpa, .{ .handle = handle, .kind = kind, .x = x, .y = y });
-        } else if (std.mem.eql(u8, &chunk.tag, &TAG_EDGE)) {
-            if (chunk.payload.len != EDGE_SIZE) return error.CorruptEdge;
-            const src_handle = std.mem.readInt(u16, chunk.payload[0..2], .little);
-            const src_out = chunk.payload[2];
-            const dst_handle = std.mem.readInt(u16, chunk.payload[3..5], .little);
-            const dst_in = chunk.payload[5];
-            try edges.append(gpa, .{ .src_handle = src_handle, .src_out = src_out, .dst_handle = dst_handle, .dst_in = dst_in });
-        }
-        // Unknown tags are ignored (the serde iterator returns every chunk; non-matching ones are skipped)
-    }
-
-    return .{ .nodes = try nodes.toOwnedSlice(gpa), .edges = try edges.toOwnedSlice(gpa) };
-}
-
-pub fn saveGraph(io: std.Io, path: []const u8, gpa: std.mem.Allocator, nodes: []const NodeEntry, edges: []const EdgeEntry) !void {
-    const bytes = try encodeGraph(gpa, nodes, edges);
-    defer gpa.free(bytes);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
-}
-
-pub fn loadGraph(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !DecodedGraph {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
-    defer gpa.free(bytes);
-    return decodeGraph(gpa, bytes);
-}
-
 // ============================ tests ============================
 
 const testing = std.testing;
-
-test "encode/decode: round-trip nodes + edges (preserves appearance order)" {
-    const gpa = testing.allocator;
-    const nodes = [_]NodeEntry{
-        .{ .handle = 0, .kind = .vco, .x = 10, .y = 20 },
-        .{ .handle = 1, .kind = .vcf, .x = 100.5, .y = -5.25 },
-        .{ .handle = 2, .kind = .output, .x = 200, .y = 0 },
-    };
-    const edges = [_]EdgeEntry{
-        .{ .src_handle = 0, .src_out = 0, .dst_handle = 1, .dst_in = 0 },
-        .{ .src_handle = 1, .src_out = 0, .dst_handle = 2, .dst_in = 0 },
-    };
-
-    const bytes = try encodeGraph(gpa, &nodes, &edges);
-    defer gpa.free(bytes);
-
-    var got = try decodeGraph(gpa, bytes);
-    defer got.deinit(gpa);
-    try testing.expectEqual(@as(usize, 3), got.nodes.len);
-    try testing.expectEqual(@as(usize, 2), got.edges.len);
-    for (nodes, got.nodes) |want, have| try testing.expectEqual(want, have);
-    for (edges, got.edges) |want, have| try testing.expectEqual(want, have);
-}
-
-test "encode/decode: empty graph (0 nodes, 0 edges)" {
-    const gpa = testing.allocator;
-    const bytes = try encodeGraph(gpa, &.{}, &.{});
-    defer gpa.free(bytes);
-    var got = try decodeGraph(gpa, bytes);
-    defer got.deinit(gpa);
-    try testing.expectEqual(@as(usize, 0), got.nodes.len);
-    try testing.expectEqual(@as(usize, 0), got.edges.len);
-}
-
-test "forward compat: skips NODE with unknown kind and unknown chunk tags" {
-    const gpa = testing.allocator;
-    var w = try serde.Writer.init(gpa, magic, schema_version);
-    defer w.deinit();
-    var buf: [NODE_SIZE]u8 = undefined;
-    packNode(.{ .handle = 0, .kind = .vco, .x = 1, .y = 2 }, &buf);
-    try w.addChunk(TAG_NODE, &buf);
-    // Unknown kind ordinal (a value beyond ModuleKind's tag count)
-    var bad: [NODE_SIZE]u8 = undefined;
-    std.mem.writeInt(u16, bad[0..2], 99, .little);
-    bad[2] = 255;
-    std.mem.writeInt(u32, bad[3..7], @bitCast(@as(f32, 0)), .little);
-    std.mem.writeInt(u32, bad[7..11], @bitCast(@as(f32, 0)), .little);
-    try w.addChunk(TAG_NODE, &bad);
-    try w.addChunk("XxYy".*, "future-unknown-chunk");
-    const bytes = try w.finish();
-    defer gpa.free(bytes);
-
-    var got = try decodeGraph(gpa, bytes);
-    defer got.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), got.nodes.len); // Unknown kind is skipped
-    try testing.expectEqual(ModuleKind.vco, got.nodes[0].kind);
-}
-
-test "backward compat: legacy sidechain(ordinal 25) fixture plus a new kind appended at the end" {
-    const gpa = testing.allocator;
-    // Legacy fixed byte fixture. NODE(sidechain, ordinal=25) + EDGE.
-    const legacy = [_]u8{
-        0x50, 0x54, 0x43, 0x47, 0x01, 0x00, 0x01, 0x00,
-        0x4E, 0x4F, 0x44, 0x45, 0x0B, 0x00, 0x00, 0x00,
-        0x07, 0x00, 0x19, 0x00, 0x00, 0x48, 0x41, 0x00,
-        0x00, 0x40, 0xC0, 0x45, 0x44, 0x47, 0x45, 0x06,
-        0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x08, 0x00,
-        0x00, 0xD8, 0x7B, 0x8E, 0x7C,
-    };
-    var old = try decodeGraph(gpa, &legacy);
-    defer old.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), old.nodes.len);
-    try testing.expectEqual(ModuleKind.sidechain, old.nodes[0].kind);
-    try testing.expectEqual(@as(u8, 25), @intFromEnum(old.nodes[0].kind));
-    try testing.expectEqual(@as(usize, 1), old.edges.len);
-    try testing.expectEqual(@as(Handle, 7), old.edges[0].src_handle);
-    try testing.expectEqual(@as(Handle, 8), old.edges[0].dst_handle);
-
-    try testing.expectEqual(@as(u8, 26), @intFromEnum(ModuleKind.slew));
-    try testing.expectEqual(@as(u8, 27), @intFromEnum(ModuleKind.sample_hold));
-    try testing.expectEqual(@as(u8, 28), @intFromEnum(ModuleKind.comparator));
-    try testing.expectEqual(@as(u8, 29), @intFromEnum(ModuleKind.ring_mod));
-    try testing.expectEqual(@as(u8, 30), @intFromEnum(ModuleKind.logic));
-}
-
-test "corruption detection: UnsupportedSchemaVersion / CorruptNode / CorruptEdge / BadMagic" {
-    const gpa = testing.allocator;
-
-    {
-        var w = try serde.Writer.init(gpa, magic, schema_version + 1);
-        defer w.deinit();
-        const bytes = try w.finish();
-        defer gpa.free(bytes);
-        try testing.expectError(error.UnsupportedSchemaVersion, decodeGraph(gpa, bytes));
-    }
-    {
-        var w = try serde.Writer.init(gpa, magic, schema_version);
-        defer w.deinit();
-        try w.addChunk(TAG_NODE, "short");
-        const bytes = try w.finish();
-        defer gpa.free(bytes);
-        try testing.expectError(error.CorruptNode, decodeGraph(gpa, bytes));
-    }
-    {
-        var w = try serde.Writer.init(gpa, magic, schema_version);
-        defer w.deinit();
-        try w.addChunk(TAG_EDGE, "x");
-        const bytes = try w.finish();
-        defer gpa.free(bytes);
-        try testing.expectError(error.CorruptEdge, decodeGraph(gpa, bytes));
-    }
-    {
-        var w = try serde.Writer.init(gpa, 0x11111111, schema_version);
-        defer w.deinit();
-        const bytes = try w.finish();
-        defer gpa.free(bytes);
-        try testing.expectError(error.BadMagic, decodeGraph(gpa, bytes));
-    }
-}
-
-test "file I/O: save→load round-trip" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    // Fixed cwd names race across parallel test binaries, so isolate with tmpDir.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/graph_io_test.ptcg", .{&tmp.sub_path});
-
-    const nodes = [_]NodeEntry{
-        .{ .handle = 3, .kind = .lfo, .x = 5, .y = 6 },
-    };
-    const edges = [_]EdgeEntry{};
-    try saveGraph(io, path, gpa, &nodes, &edges);
-
-    var got = try loadGraph(io, gpa, path);
-    defer got.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), got.nodes.len);
-    try testing.expectEqual(nodes[0], got.nodes[0]);
-    try testing.expectEqual(@as(usize, 0), got.edges.len);
-}
 
 test "stable export: matches on a NodeId basis even when runtime handles differ" {
     const gpa = testing.allocator;

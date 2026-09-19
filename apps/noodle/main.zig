@@ -4956,7 +4956,7 @@ const stepSeqBassInit = modular.StepSeq{
 /// `modular.ModuleKind` → comptime dispatch into `dyn.add(k, .{})`. Same "runtime enum → comptime call"
 /// pattern as `addByPaletteIndex`'s `inline for` (`switch (kind) { inline else
 /// => |k| ... }` generates a comptime-specialised branch per tag; `k` inside the branch is comptime).
-/// Used by both `actionAddNode` (kind name) and `load_graph` (typed kind from `graph_io.decodeGraph`).
+/// Used by both `actionAddNode` (kind name) and `load_graph` (typed kind from the decoded graph).
 fn addNodeByKind(app: *App, kind: modular.ModuleKind) !Handle {
     return switch (kind) {
         inline else => |k| app.dyn.add(k, .{}),
@@ -5241,11 +5241,11 @@ fn actionRemoveMacro(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]co
 }
 
 // ============================================================================
-// save_graph / load_graph (KNGN-compatible aliases; legacy PTCG still loads).
+// save_graph / load_graph: aliases for the project file.
 //
 // Hot-path declaration: save/load are event only. Do not touch the RT path.
 // save_graph = full KNGN save (same content as save_project).
-// load_graph = apply graph/Ledger/GENR from KNGN. PTCG also loads (empty Ledger reset; GENR disabled).
+// load_graph = apply graph/Ledger/GENR from the project file.
 // ============================================================================
 
 fn collectNodesEdges(app: *App, node_buf: *[MAX_MODULES]project_io.NodeEntry, edge_buf: *[MAX_EDGES]project_io.EdgeEntry) struct { nodes: []project_io.NodeEntry, edges: []project_io.EdgeEntry } {
@@ -5499,7 +5499,7 @@ fn applyGraphReplace(
     }
 
     // master output is outside KNGN chunks; restore staging output from the GENR output role
-    // (without it, load is silent. Legacy PTCG has no GENR so does not setOutput).
+    // (without it, load is silent: a graph with no GENR does not setOutput).
     if (app.patch.output_h != project_io.INVALID_ROLE_HANDLE and app.dyn.isActive(app.patch.output_h)) {
         app.dyn.setOutput(app.patch.output_h);
         try app.dyn.publish();
@@ -5510,10 +5510,10 @@ fn applyGraphReplace(
 
 /// Publish params + pattern.
 /// `quantize_bar=true`: required when the same load also applies seed (so seed's anchor reset does not wipe the pattern;
-/// at the bar boundary, seed→pending_bar_cmd last-wins). KNGN/MPRJ load / SYNC.
+/// at the bar boundary, seed→pending_bar_cmd last-wins). Project load / SYNC.
 /// `quantize_bar=false`: pattern-only (load_pattern). Apply immediately (as before).
-/// Callers pass `loaded.apply_seed_song` to mean "quantize only when pattern and seed share a format".
-/// The combo `apply_params_pattern=true` and `apply_seed_song=false` does not exist in current formats.
+/// A project load passes true (it carries both); `load_pattern`, which applies the pattern alone,
+/// passes false.
 fn applyParamsPattern(app: *App, params: Params, pattern: pattern_io.PatternPayload, quantize_bar: bool) void {
     app.params = params;
     publishControls(app.patch, app.params);
@@ -5566,16 +5566,8 @@ fn actionLoadGraph(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]cons
     var decoded = try project_io.load(app.io, gpa, path, Params);
     defer decoded.deinit(gpa);
 
-    if (!decoded.apply_graph) return error.UnsupportedFormat;
-
-    const ledger_ptr: ?*const group.Ledger = if (decoded.apply_ledger and decoded.format == .noodle) &decoded.ledger else null;
-    const genr_opt: ?project_io.GenRoleHandles = if (decoded.apply_genr and decoded.format == .noodle) decoded.genr else null;
     const nprm_opt: ?[]const project_io.NodeParamRecord = if (decoded.apply_node_params) decoded.node_params else null;
-    // PTCG: apply_ledger/genr are true but empty/INVALID (decodeFromPtcg)
-    const result = if (decoded.format == .ptcg)
-        try applyGraphReplace(app, decoded.nodes, decoded.edges, null, null, null, decoded.node_id_refs, decoded.next_node_id)
-    else
-        try applyGraphReplace(app, decoded.nodes, decoded.edges, ledger_ptr, genr_opt, nprm_opt, decoded.node_id_refs, decoded.next_node_id);
+    const result = try applyGraphReplace(app, decoded.nodes, decoded.edges, &decoded.ledger, decoded.genr, nprm_opt, decoded.node_id_refs, decoded.next_node_id);
 
     return std.fmt.bufPrint(buf, "nodes={d}/{d} edges={d}/{d}", .{
         result.nodes_restored, decoded.nodes.len, result.edges_restored, decoded.edges.len,
@@ -5666,7 +5658,7 @@ fn registerPatchActions(app: *App) void {
         .ctx = app,
         .run = actionLoadGraph,
         .network_policy = patchPolicy("load_graph"),
-        .desc = "load graph/Ledger/GENR from KNGN (or legacy PTCG); reject while synced",
+        .desc = "load graph/Ledger/GENR from a project file; reject while synced",
     });
     // Full re-layout of the display graph. Empty args expand to a canonical target-list payload (.relay).
     platform.registerAction(.{
@@ -6305,7 +6297,6 @@ fn integratedStateSyncImport(ctx: *anyopaque, bytes: []const u8) anyerror!void {
     const gpa = std.heap.c_allocator;
     var decoded = try project_io.decode(Params, gpa, bytes);
     defer decoded.deinit(gpa);
-    if (decoded.format != .noodle) return error.UnsupportedFormat;
 
     // Destructive apply only after validation completes (capacity is inside applyGraphReplace)
     const nprm_opt: ?[]const project_io.NodeParamRecord = if (decoded.apply_node_params) decoded.node_params else null;
@@ -7214,11 +7205,11 @@ fn actionSetPitch(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]const
 }
 
 // ============================================================================
-// save_pattern / load_pattern (KNGN-compatible aliases; legacy MDLP still loads).
+// save_pattern / load_pattern: SPRM/PTRN only, from the project file.
 //
 // Hot-path declaration: save/load are event only. Do not touch the RT path.
 // save_pattern = full KNGN save (same content as save_project).
-// load_pattern = apply SPRM/PTRN only from KNGN/MDLP.
+// load_pattern = apply SPRM/PTRN only.
 // ============================================================================
 
 /// Map the current `PatternCommand` into `pattern_io.PatternPayload` (app-free plain struct).
@@ -7267,7 +7258,6 @@ fn actionLoadPattern(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]co
     const gpa = std.heap.c_allocator;
     var loaded = try project_io.load(app.io, gpa, path, Params);
     defer loaded.deinit(gpa);
-    if (!loaded.apply_params_pattern) return error.UnsupportedFormat;
     // pattern-only: no seed → apply immediately (quantize_bar=false).
     applyParamsPattern(app, loaded.params, loaded.pattern, false);
     // No NPRM, so one-shot apply legacy SPRM transport fields into the graph.
@@ -7518,7 +7508,7 @@ fn actionSaveProject(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]co
     return "ok";
 }
 
-/// `load_project <path>`: auto-detect KNGN or legacy MDLP/MPRJ/PTCG. local_only; not recorded.
+/// `load_project <path>`: read a project file. local_only; not recorded.
 /// Load a project, reporting a failure on screen before handing the error back.
 /// Wraps the whole operation rather than the decode alone, so a file that parses but cannot be
 /// applied reports too. A caller that only discards the error still leaves the operator informed.
@@ -7541,28 +7531,16 @@ fn loadProjectInner(ctx: *anyopaque, args: []const u8, buf: []u8) anyerror![]con
     };
     defer loaded.deinit(gpa);
 
-    if (loaded.apply_graph) {
-        const ledger_ptr: ?*const group.Ledger = if (loaded.apply_ledger and loaded.format == .noodle) &loaded.ledger else null;
-        const genr_opt: ?project_io.GenRoleHandles = if (loaded.apply_genr and loaded.format == .noodle) loaded.genr else null;
-        const nprm_opt: ?[]const project_io.NodeParamRecord = if (loaded.apply_node_params) loaded.node_params else null;
-        const result = if (loaded.format == .ptcg)
-            try applyGraphReplace(app, loaded.nodes, loaded.edges, null, null, null, loaded.node_id_refs, loaded.next_node_id)
-        else
-            try applyGraphReplace(app, loaded.nodes, loaded.edges, ledger_ptr, genr_opt, nprm_opt, loaded.node_id_refs, loaded.next_node_id);
-        // Use apply_seed_song as the quantize_bar proxy (last-wins quantize only for co-resident formats. See applyParamsPattern).
-        if (loaded.apply_params_pattern) applyParamsPattern(app, loaded.params, loaded.pattern, loaded.apply_seed_song);
-        if (loaded.apply_seed_song) applySeedSong(app, loaded.seed, loaded.song);
-        app.pushMetaEvent("load_project");
-        return std.fmt.bufPrint(buf, "format={s} nodes={d}/{d} edges={d}/{d}", .{
-            @tagName(loaded.format), result.nodes_restored, loaded.nodes.len, result.edges_restored, loaded.edges.len,
-        }) catch "ok";
-    }
-
-    // Same: apply_seed_song → quantize_bar (current formats have no pattern-only+seed combo).
-    if (loaded.apply_params_pattern) applyParamsPattern(app, loaded.params, loaded.pattern, loaded.apply_seed_song);
-    if (loaded.apply_seed_song) applySeedSong(app, loaded.seed, loaded.song);
+    const nprm_opt: ?[]const project_io.NodeParamRecord = if (loaded.apply_node_params) loaded.node_params else null;
+    const result = try applyGraphReplace(app, loaded.nodes, loaded.edges, &loaded.ledger, loaded.genr, nprm_opt, loaded.node_id_refs, loaded.next_node_id);
+    // Pattern and seed arrive together, so the pattern is staged to the bar boundary and the
+    // seed's anchor reset wins there rather than wiping it (see applyParamsPattern).
+    applyParamsPattern(app, loaded.params, loaded.pattern, true);
+    applySeedSong(app, loaded.seed, loaded.song);
     app.pushMetaEvent("load_project");
-    return std.fmt.bufPrint(buf, "format={s}", .{@tagName(loaded.format)}) catch "ok";
+    return std.fmt.bufPrint(buf, "nodes={d}/{d} edges={d}/{d}", .{
+        result.nodes_restored, loaded.nodes.len, result.edges_restored, loaded.edges.len,
+    }) catch "ok";
 }
 
 /// `action render <path> <seconds>`: write master to a PCM16 WAV via an offline LofiPatch.
@@ -7885,7 +7863,7 @@ fn registerActions(app: *App) void {
         .ctx = app,
         .run = actionLoadPattern,
         .network_policy = patchPolicy("load_pattern"),
-        .desc = "load SPRM/PTRN from KNGN (or legacy MDLP); reject while synced",
+        .desc = "load SPRM/PTRN from a project file; reject while synced",
     });
     platform.registerAction(.{ .name = "seed", .ctx = app, .run = recordedAction("seed"), .network_policy = patchPolicy("seed") });
     // mini-notation. Recipes record the raw notation text (replay re-evaluates in counter order → deterministic).
@@ -7924,7 +7902,7 @@ fn registerActions(app: *App) void {
         .ctx = app,
         .run = actionLoadProject,
         .network_policy = patchPolicy("load_project"),
-        .desc = "load KNGN or legacy MDLP/MPRJ/PTCG; reject while synced",
+        .desc = "load a project file; reject while synced",
     });
 }
 

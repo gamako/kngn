@@ -1,22 +1,25 @@
 //! apps/noodle: unified project serialization.
 //!
 //! Chunks placed in a libs/serde versioned container (magic = `NDL1`, schema_version=2):
-//!   - SPRM: scalar Params (the existing MPRJ flat packer)
+//!   - SPRM: scalar Params (flat-packed)
 //!   - PTRN: grid/303 pattern (PatternPayload, 33B)
 //!   - SEED: base_seed + notation_seed + notation_counter (20B)
 //!   - SONG: Phrase/Chain/Song (1890B)
-//!   - NODE x N / EDGE x M: the raw graph (the existing PTCG 11B/6B layout)
+//!   - NODE x N / EDGE x M: the raw graph (11B / 6B entries)
 //!   - NPRM: per-node DSP parameters (descriptor name + scalar/choice; an optional chunk)
-//!   - NIDM: next_node_id (schema 2)
-//!   - NREF: the saved_handle <-> NodeId mapping (schema 2)
+//!   - NIDM: next_node_id (required with a non-empty graph)
+//!   - NREF: the saved_handle <-> NodeId mapping (required with a non-empty graph)
 //!   - LEDG: the entire group.Ledger (fixed length)
 //!   - GENR: LofiPatch's generation-role -> saved-handle mapping (unified format only)
 //!
-//! The writer emits only NDL1. The reader auto-detects NDL1 plus the legacy MDLP / MPRJ / PTCG formats.
-//! Schema 1 (no NIDM/NREF) falls back to deterministic numbering by node appearance order.
+//! The reader accepts NDL1 at `schema_version` and nothing else. Any other magic or schema number
+//! is refused, so a project from a different build of this repository fails to open rather than
+//! loading as something subtly wrong.
 //!
-//! **ModuleKind compatibility**: the enum ordinal is part of the persisted format. New kinds may only be appended at the end.
-//! Reordering, deleting, or renaming is forbidden. An unknown ordinal is skipped per NODE (for PTCG compatibility).
+//! **ModuleKind ordinals**: the enum ordinal is part of the persisted format. New kinds may only be appended at the end.
+//! Reordering, deleting, or renaming is forbidden. Appending keeps every saved ordinal meaning the same kind; it does
+//! not make a newer file readable here: a NODE naming an ordinal this build lacks refuses the whole file with
+//! `error.UnknownModuleKind`, since a patch with a module silently dropped could be saved back over the original.
 //!
 //! **Avoiding a circular import**: Params/SongData/LofiPatch are not imported.
 //! The Ledger is passed as group.Ledger; the graph is passed as graph_io's NodeEntry/EdgeEntry.
@@ -33,11 +36,8 @@ const group = @import("group.zig");
 /// 'NDL1', a little-endian u32: the format's own name plus its generation, so that renaming
 /// the tool never renames the file format (a lesson from the magic this one replaces).
 pub const magic: u32 = @as(u32, 'N') | (@as(u32, 'D') << 8) | (@as(u32, 'L') << 16) | (@as(u32, '1') << 24);
-/// The legacy MPRJ magic (read compatibility only; the writer never emits it).
-pub const mprj_magic: u32 = @as(u32, 'M') | (@as(u32, 'P') << 8) | (@as(u32, 'R') << 16) | (@as(u32, 'J') << 24);
-/// schema 2 means NIDM/NREF are present. The reader also accepts schema 1 (falling back to numbering).
+/// The one schema this module writes and reads.
 pub const schema_version: u16 = 2;
-pub const schema_version_v1: u16 = 1;
 
 const TAG_SPRM: [4]u8 = "SPRM".*;
 const TAG_PTRN: [4]u8 = "PTRN".*;
@@ -67,8 +67,6 @@ pub const NodeIdRef = struct {
     id: NodeId,
 };
 
-pub const FormatKind = enum { noodle, mdlp, mprj, ptcg };
-
 pub const DecodeError = error{
     MissingSprm,
     MissingPtrn,
@@ -81,6 +79,7 @@ pub const DecodeError = error{
     CorruptSeed,
     CorruptSong,
     CorruptNode,
+    UnknownModuleKind,
     CorruptEdge,
     CorruptLedger,
     CorruptGenr,
@@ -174,41 +173,23 @@ const SEED_SIZE: usize = 20;
 const SONG_SIZE: usize = 1890;
 const GENR_SIZE: usize = GenRole.count * 2;
 // LEDG: group_of[GROUP_HANDLE_BASE]u8 + groups[MAX_GROUPS] * (header + 8*13*2 exposed).
-//
-// **Write format (v2)**: header includes Group.identity (u64 LE). This is what packLedger emits.
-// **Legacy read format (v1)**: 16B header without identity. The reader accepts both sizes and
-// assigns fresh monotonic identities on v1 load (same rule as Ledger.alloc). N via -Dmax-modules.
+// The group header carries Group.identity (u64 LE). N via -Dmax-modules.
 const LEDG_EXPOSED_BYTES: usize = group.MAX_EXPOSED * 13 * 2;
-/// Current write format: common 16B fields + identity u64.
-const LEDG_GROUP_HEADER_V2: usize = 24;
-const LEDG_GROUP_SIZE_V2: usize = LEDG_GROUP_HEADER_V2 + LEDG_EXPOSED_BYTES;
-const LEDG_SIZE_V2: usize = group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE_V2;
-/// Legacy read-only format (pre-identity). Never written by the current packer.
-const LEDG_GROUP_HEADER_V1: usize = 16;
-const LEDG_GROUP_SIZE_V1: usize = LEDG_GROUP_HEADER_V1 + LEDG_EXPOSED_BYTES;
-const LEDG_SIZE_V1: usize = group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE_V1;
-
-// Aliases for the write path (call sites keep using LEDG_SIZE / LEDG_GROUP_HEADER).
-const LEDG_GROUP_HEADER: usize = LEDG_GROUP_HEADER_V2;
-const LEDG_GROUP_SIZE: usize = LEDG_GROUP_SIZE_V2;
-const LEDG_SIZE: usize = LEDG_SIZE_V2;
+/// Common 16B fields + identity u64.
+const LEDG_GROUP_HEADER: usize = 24;
+const LEDG_GROUP_SIZE: usize = LEDG_GROUP_HEADER + LEDG_EXPOSED_BYTES;
+const LEDG_SIZE: usize = group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE;
 
 comptime {
     if (GenRole.count != 30) @compileError("GENR role count changed; update schema or tests");
-    // Self-consistency of the size formulas (N-independent shape).
-    if (LEDG_SIZE_V2 != group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE_V2)
-        @compileError("LEDG v2 size formula mismatch");
-    if (LEDG_SIZE_V1 != group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE_V1)
-        @compileError("LEDG v1 size formula mismatch");
-    if (LEDG_GROUP_SIZE_V2 != 232)
-        @compileError("LEDG v2 per-group size mismatch (write format)");
-    if (LEDG_GROUP_SIZE_V1 != 224)
-        @compileError("LEDG v1 per-group size mismatch (legacy read format)");
-    // Fixed known sizes at default N=48.
-    if (group.GROUP_HANDLE_BASE == 48 and LEDG_SIZE_V2 != 1904)
-        @compileError("LEDG v2 size mismatch for default N=48");
-    if (group.GROUP_HANDLE_BASE == 48 and LEDG_SIZE_V1 != 1840)
-        @compileError("LEDG v1 size mismatch for default N=48");
+    // Self-consistency of the size formula (N-independent shape).
+    if (LEDG_SIZE != group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE)
+        @compileError("LEDG size formula mismatch");
+    if (LEDG_GROUP_SIZE != 232)
+        @compileError("LEDG per-group size mismatch");
+    // Fixed known size at default N=48.
+    if (group.GROUP_HANDLE_BASE == 48 and LEDG_SIZE != 1904)
+        @compileError("LEDG size mismatch for default N=48");
 }
 
 // -- scalar Params packer --
@@ -465,7 +446,7 @@ fn validateSong(s: SongPayload, loop_raw: u8) error{CorruptSong}!void {
     }
 }
 
-// -- NODE / EDGE (reusing the PTCG layout) --
+// -- NODE / EDGE --
 
 fn packNode(n: NodeEntry, out: *[NODE_SIZE]u8) void {
     std.mem.writeInt(u16, out[0..2], n.handle, .little);
@@ -488,10 +469,10 @@ fn moduleKindFromU8(v: u8) ?graph_io.ModuleKind {
     return null;
 }
 
-fn unpackNode(payload: []const u8) error{ CorruptNode, NonFiniteField }!?NodeEntry {
+fn unpackNode(payload: []const u8) error{ CorruptNode, UnknownModuleKind, NonFiniteField }!NodeEntry {
     if (payload.len != NODE_SIZE) return error.CorruptNode;
     const handle = std.mem.readInt(u16, payload[0..2], .little);
-    const kind = moduleKindFromU8(payload[2]) orelse return null;
+    const kind = moduleKindFromU8(payload[2]) orelse return error.UnknownModuleKind;
     const x: f32 = @bitCast(std.mem.readInt(u32, payload[3..7], .little));
     const y: f32 = @bitCast(std.mem.readInt(u32, payload[7..11], .little));
     if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.NonFiniteField;
@@ -583,16 +564,10 @@ fn packLedger(ledger: *const group.Ledger, out: *[LEDG_SIZE]u8) void {
     std.debug.assert(off == LEDG_SIZE);
 }
 
-/// Unpack LEDG payload. Accepts **v2** (write format, with identity) and **v1** (legacy, no identity).
-/// On v1, active groups receive fresh monotonic identities (same rule as `Ledger.alloc`).
+/// Unpack a LEDG payload. Its length is fixed by the schema, so any other length is a corrupt
+/// chunk — including a payload laid out by a build that wrote a different group header.
 fn unpackLedger(bytes: []const u8) error{ CorruptLedger, NonFiniteField }!group.Ledger {
-    const has_identity: bool = if (bytes.len == LEDG_SIZE_V2)
-        true
-    else if (bytes.len == LEDG_SIZE_V1)
-        false
-    else
-        return error.CorruptLedger;
-    const group_header: usize = if (has_identity) LEDG_GROUP_HEADER_V2 else LEDG_GROUP_HEADER_V1;
+    if (bytes.len != LEDG_SIZE) return error.CorruptLedger;
 
     var ledger: group.Ledger = .{};
     var off: usize = 0;
@@ -621,21 +596,16 @@ fn unpackLedger(bytes: []const u8) error{ CorruptLedger, NonFiniteField }!group.
         g.n_out = bytes[off + 13];
         g.template_n_in = bytes[off + 14];
         g.template_n_out = bytes[off + 15];
-        if (has_identity) {
-            g.identity = std.mem.readInt(u64, bytes[off + 16 ..][0..8], .little);
-            if (g.active) {
-                if (g.identity == 0) return error.CorruptLedger;
-                if (g.identity > max_identity) max_identity = g.identity;
-            } else {
-                g.identity = 0;
-            }
+        g.identity = std.mem.readInt(u64, bytes[off + 16 ..][0..8], .little);
+        if (g.active) {
+            if (g.identity == 0) return error.CorruptLedger;
+            if (g.identity > max_identity) max_identity = g.identity;
         } else {
-            // v1: identities assigned after the loop (monotonic, collision-free within the file).
             g.identity = 0;
         }
         if (g.n_in > group.MAX_EXPOSED or g.n_out > group.MAX_EXPOSED) return error.CorruptLedger;
         if (g.template_n_in > g.n_in or g.template_n_out > g.n_out) return error.CorruptLedger;
-        off += group_header;
+        off += LEDG_GROUP_HEADER;
         for (&g.exposed_in) |*ep| {
             ep.* = try unpackExposed(bytes[off..][0..13]);
             off += 13;
@@ -661,20 +631,8 @@ fn unpackLedger(bytes: []const u8) error{ CorruptLedger, NonFiniteField }!group.
     }
     std.debug.assert(off == bytes.len);
 
-    if (has_identity) {
-        ledger.next_identity = max_identity + 1;
-        if (ledger.next_identity == 0) ledger.next_identity = 1;
-    } else {
-        // Same allocation rule as Ledger.alloc: start at 1, never 0, no reuse within this ledger.
-        var next: u64 = 1;
-        for (&ledger.groups) |*g| {
-            if (!g.active) continue;
-            g.identity = next;
-            next += 1;
-            if (next == 0) next = 1;
-        }
-        ledger.next_identity = next;
-    }
+    ledger.next_identity = max_identity + 1;
+    if (ledger.next_identity == 0) ledger.next_identity = 1;
     // The group referenced by group_of must be active
     for (ledger.group_of) |gid_opt| {
         if (gid_opt) |gid| {
@@ -682,42 +640,6 @@ fn unpackLedger(bytes: []const u8) error{ CorruptLedger, NonFiniteField }!group.
         }
     }
     return ledger;
-}
-
-/// Pack legacy v1 LEDG (no identity field). Used only by fixed fixtures / migration tests.
-/// The production writer always uses packLedger (v2).
-fn packLedgerV1(ledger: *const group.Ledger, out: *[LEDG_SIZE_V1]u8) void {
-    var off: usize = 0;
-    for (ledger.group_of) |gid_opt| {
-        out[off] = if (gid_opt) |gid| gid else 0xff;
-        off += 1;
-    }
-    for (ledger.groups) |g| {
-        out[off] = @intFromBool(g.active);
-        out[off + 1] = @intFromEnum(g.kind);
-        out[off + 2] = @intFromBool(g.collapsed);
-        out[off + 3] = g.grid_rows;
-        std.mem.writeInt(u32, out[off + 4 ..][0..4], @bitCast(g.pos.x), .little);
-        std.mem.writeInt(u32, out[off + 8 ..][0..4], @bitCast(g.pos.y), .little);
-        out[off + 12] = g.n_in;
-        out[off + 13] = g.n_out;
-        out[off + 14] = g.template_n_in;
-        out[off + 15] = g.template_n_out;
-        off += LEDG_GROUP_HEADER_V1;
-        for (g.exposed_in) |ep| {
-            var buf: [13]u8 = undefined;
-            packExposed(ep, &buf);
-            @memcpy(out[off..][0..13], &buf);
-            off += 13;
-        }
-        for (g.exposed_out) |ep| {
-            var buf: [13]u8 = undefined;
-            packExposed(ep, &buf);
-            @memcpy(out[off..][0..13], &buf);
-            off += 13;
-        }
-    }
-    std.debug.assert(off == LEDG_SIZE_V1);
 }
 
 /// Remaps the Ledger using an old-handle -> new-handle mapping (slots, order, and coordinates are left unchanged).
@@ -1020,24 +942,10 @@ pub fn validateNodeIdRefs(nodes: []const NodeEntry, refs: []const NodeIdRef, nex
     if (next_node_id <= max_id) return error.CorruptNidm;
 }
 
-/// schema 1 / PTCG: assigns NodeIds by node appearance order, returning refs and next (caller frees them).
-pub fn buildFallbackNodeIdRefs(gpa: std.mem.Allocator, nodes: []const NodeEntry) !struct { refs: []NodeIdRef, next: u64 } {
-    const refs = try gpa.alloc(NodeIdRef, nodes.len);
-    errdefer gpa.free(refs);
-    var ids_buf: [MAX_NPRM_NODES]NodeId = undefined;
-    std.debug.assert(nodes.len <= MAX_NPRM_NODES);
-    const next = graph_io.assignFallbackNodeIds(nodes, ids_buf[0..nodes.len]);
-    for (nodes, 0..) |n, i| {
-        refs[i] = .{ .saved_handle = n.handle, .id = ids_buf[i] };
-    }
-    return .{ .refs = refs, .next = next };
-}
-
 // ── encode / decode ──────────────────────────────────────────────────────────
 
 pub fn Decoded(comptime P: type) type {
     return struct {
-        format: FormatKind,
         params: P,
         pattern: pattern_io.PatternPayload,
         seed: SeedPayload,
@@ -1050,13 +958,9 @@ pub fn Decoded(comptime P: type) type {
         next_node_id: u64,
         ledger: group.Ledger,
         genr: GenRoleHandles,
-        /// Whether this group of fields should be applied, for a partial format
-        apply_params_pattern: bool,
-        apply_seed_song: bool,
-        apply_graph: bool,
+        /// Whether NPRM was present. Every other group of fields is required by the schema, so
+        /// a decoded project always carries them.
         apply_node_params: bool,
-        apply_ledger: bool,
-        apply_genr: bool,
 
         pub fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
             freeNodeParamRecords(gpa, self.node_params);
@@ -1141,59 +1045,12 @@ pub fn encode(comptime P: type, gpa: std.mem.Allocator, params: P, input: Encode
     return w.finish();
 }
 
-/// For generating legacy MPRJ fixtures (test-only; the production writer emits only NDL1).
-pub fn encodeMprj(
-    comptime P: type,
-    gpa: std.mem.Allocator,
-    params: P,
-    pattern: pattern_io.PatternPayload,
-    seed: SeedPayload,
-    song: SongPayload,
-) ![]u8 {
-    var w = try serde.Writer.init(gpa, mprj_magic, schema_version);
-    errdefer w.deinit();
-    var pbuf: [packedSize(P)]u8 = undefined;
-    packInto(P, params, &pbuf);
-    try w.addChunk(TAG_SPRM, &pbuf);
-    var tbuf: [PTRN_SIZE]u8 = undefined;
-    packPattern(pattern, &tbuf);
-    try w.addChunk(TAG_PTRN, &tbuf);
-    var sbuf: [SEED_SIZE]u8 = undefined;
-    packSeed(seed, &sbuf);
-    try w.addChunk(TAG_SEED, &sbuf);
-    var songbuf: [SONG_SIZE]u8 = undefined;
-    packSong(song, &songbuf);
-    try w.addChunk(TAG_SONG, &songbuf);
-    return w.finish();
-}
-
-fn emptyDecoded(comptime P: type, format: FormatKind) Decoded(P) {
-    return .{
-        .format = format,
-        .params = .{},
-        .pattern = .{},
-        .seed = .{},
-        .song = .{},
-        .nodes = &.{},
-        .edges = &.{},
-        .node_params = &.{},
-        .node_id_refs = &.{},
-        .next_node_id = 1,
-        .ledger = .{},
-        .genr = .{},
-        .apply_params_pattern = false,
-        .apply_seed_song = false,
-        .apply_graph = false,
-        .apply_node_params = false,
-        .apply_ledger = false,
-        .apply_genr = false,
-    };
-}
-
-fn decodeNoodle(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !Decoded(P) {
+/// Decodes a project file. nodes/edges are gpa-allocated (caller must deinit).
+/// Another magic (`error.BadMagic`, from the container) or another schema number
+/// (`error.UnsupportedSchemaVersion`) is refused before any chunk is read.
+pub fn decode(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !Decoded(P) {
     const container = try serde.Container.parse(bytes, magic);
-    if (container.schemaVersion() > schema_version) return error.UnsupportedSchemaVersion;
-    const file_schema = container.schemaVersion();
+    if (container.schemaVersion() != schema_version) return error.UnsupportedSchemaVersion;
 
     var seen_sprm = false;
     var seen_ptrn = false;
@@ -1258,7 +1115,7 @@ fn decodeNoodle(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !De
             seen_genr = true;
             genr_c = chunk.payload;
         } else if (std.mem.eql(u8, &chunk.tag, &TAG_NODE)) {
-            if (try unpackNode(chunk.payload)) |n| try nodes.append(gpa, n);
+            try nodes.append(gpa, try unpackNode(chunk.payload));
         } else if (std.mem.eql(u8, &chunk.tag, &TAG_EDGE)) {
             try edges.append(gpa, try unpackEdge(chunk.payload));
         }
@@ -1302,20 +1159,14 @@ fn decodeNoodle(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !De
         next_node_id = try unpackNidm(nidm_payload);
         node_id_refs = try unpackNref(gpa, nref_payload);
         try validateNodeIdRefs(owned_nodes, node_id_refs, next_node_id);
-    } else if (file_schema >= schema_version) {
-        // At schema 2+, missing NIDM/NREF is allowed only for an empty graph
+    } else {
+        // Missing NIDM/NREF is allowed only for an empty graph
         if (owned_nodes.len != 0) return error.CorruptNidm;
         next_node_id = 1;
         node_id_refs = &.{};
-    } else {
-        // schema 1: deterministic fallback
-        const fb = try buildFallbackNodeIdRefs(gpa, owned_nodes);
-        node_id_refs = fb.refs;
-        next_node_id = fb.next;
     }
 
     return .{
-        .format = .noodle,
         .params = try unpackFrom(P, sprm_b),
         .pattern = unpackPattern(ptrn_b),
         .seed = unpackSeed(seed_b),
@@ -1327,80 +1178,8 @@ fn decodeNoodle(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !De
         .next_node_id = next_node_id,
         .ledger = try unpackLedger(ledg_b),
         .genr = try unpackGenr(genr_b),
-        .apply_params_pattern = true,
-        .apply_seed_song = true,
-        .apply_graph = true,
         .apply_node_params = apply_node_params,
-        .apply_ledger = true,
-        .apply_genr = true,
     };
-}
-
-fn decodeFromMdlp(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !Decoded(P) {
-    _ = gpa;
-    const loaded = try pattern_io.decode(P, bytes);
-    var out = emptyDecoded(P, .mdlp);
-    out.params = loaded.params;
-    out.pattern = loaded.pattern;
-    out.apply_params_pattern = true;
-    return out;
-}
-
-fn decodeFromMprj(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !Decoded(P) {
-    _ = gpa;
-    const container = try serde.Container.parse(bytes, mprj_magic);
-    if (container.schemaVersion() > schema_version) return error.UnsupportedSchemaVersion;
-
-    const sprm = container.find(TAG_SPRM) orelse return error.MissingSprm;
-    if (sprm.len != packedSize(P)) return error.CorruptSprm;
-    const ptrn = container.find(TAG_PTRN) orelse return error.MissingPtrn;
-    if (ptrn.len != PTRN_SIZE) return error.CorruptPtrn;
-    const seed_c = container.find(TAG_SEED) orelse return error.MissingSeed;
-    if (seed_c.len != SEED_SIZE) return error.CorruptSeed;
-    const song_c = container.find(TAG_SONG) orelse return error.MissingSong;
-    if (song_c.len != SONG_SIZE) return error.CorruptSong;
-
-    const song = unpackSong(song_c);
-    try validateSong(song, song_c[SONG_SIZE - 1]);
-
-    var out = emptyDecoded(P, .mprj);
-    out.params = try unpackFrom(P, sprm);
-    out.pattern = unpackPattern(ptrn);
-    out.seed = unpackSeed(seed_c);
-    out.song = song;
-    out.apply_params_pattern = true;
-    out.apply_seed_song = true;
-    return out;
-}
-
-fn decodeFromPtcg(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !Decoded(P) {
-    var graph = try graph_io.decodeGraph(gpa, bytes);
-    errdefer graph.deinit(gpa);
-    var out = emptyDecoded(P, .ptcg);
-    out.nodes = graph.nodes;
-    out.edges = graph.edges;
-    graph.nodes = &.{};
-    graph.edges = &.{};
-    const fb = try buildFallbackNodeIdRefs(gpa, out.nodes);
-    out.node_id_refs = fb.refs;
-    out.next_node_id = fb.next;
-    out.apply_graph = true;
-    out.apply_ledger = true; // Reset to an empty Ledger
-    out.apply_genr = true; // invalidate
-    out.ledger = .{};
-    out.genr = .{}; // all INVALID
-    return out;
-}
-
-/// Decodes by auto-detecting the magic. nodes/edges are gpa-allocated (caller must deinit).
-pub fn decode(comptime P: type, gpa: std.mem.Allocator, bytes: []const u8) !Decoded(P) {
-    if (bytes.len < 4) return error.BadMagic;
-    const m = std.mem.readInt(u32, bytes[0..4], .little);
-    if (m == magic) return decodeNoodle(P, gpa, bytes);
-    if (m == pattern_io.magic) return decodeFromMdlp(P, gpa, bytes);
-    if (m == mprj_magic) return decodeFromMprj(P, gpa, bytes);
-    if (m == graph_io.magic) return decodeFromPtcg(P, gpa, bytes);
-    return error.BadMagic;
 }
 
 pub fn save(
@@ -1487,7 +1266,6 @@ test "container magic: the writer emits NDL1 and older magics are refused" {
 
     var got = try decode(TestParams, gpa, bytes);
     defer got.deinit(gpa);
-    try testing.expect(got.format == .noodle);
 
     // The retired magic is not in the reader's accepted set, so a file written by an older
     // build is refused rather than misread.
@@ -1520,7 +1298,6 @@ test "noodle encode/decode: full field round-trip" {
     var got = try decode(TestParams, gpa, bytes);
     defer got.deinit(gpa);
 
-    try testing.expect(got.format == .noodle);
     try testing.expectEqual(params, got.params);
     try testing.expectEqual(input.pattern, got.pattern);
     try testing.expectEqual(input.seed, got.seed);
@@ -1562,6 +1339,56 @@ test "noodle encode→decode→encode: canonical bytes bit-identical" {
     });
     defer gpa.free(b);
     try testing.expectEqualSlices(u8, a, b);
+}
+
+test "a NODE naming a kind this build lacks refuses the file" {
+    const gpa = testing.allocator;
+    const input = sampleInput();
+    var w = try serde.Writer.init(gpa, magic, schema_version);
+    defer w.deinit();
+    var pbuf: [packedSize(TestParams)]u8 = undefined;
+    packInto(TestParams, .{}, &pbuf);
+    try w.addChunk(TAG_SPRM, &pbuf);
+    var tbuf: [PTRN_SIZE]u8 = undefined;
+    packPattern(input.pattern, &tbuf);
+    try w.addChunk(TAG_PTRN, &tbuf);
+    var sbuf: [SEED_SIZE]u8 = undefined;
+    packSeed(input.seed, &sbuf);
+    try w.addChunk(TAG_SEED, &sbuf);
+    var songbuf: [SONG_SIZE]u8 = undefined;
+    packSong(input.song, &songbuf);
+    try w.addChunk(TAG_SONG, &songbuf);
+
+    // The file a build with one more kind writes: one node this build knows, one whose kind
+    // ordinal it does not, and an NREF entry for each. Dropping the unknown node would load a
+    // patch with a module missing, which a save would then write over the original.
+    var good: [NODE_SIZE]u8 = undefined;
+    packNode(input.nodes[0], &good);
+    try w.addChunk(TAG_NODE, &good);
+    const unknown_handle: Handle = 7;
+    var unknown: [NODE_SIZE]u8 = undefined;
+    std.mem.writeInt(u16, unknown[0..2], unknown_handle, .little);
+    unknown[2] = 255; // beyond ModuleKind's tag count
+    std.mem.writeInt(u32, unknown[3..7], @bitCast(@as(f32, 0)), .little);
+    std.mem.writeInt(u32, unknown[7..11], @bitCast(@as(f32, 0)), .little);
+    try w.addChunk(TAG_NODE, &unknown);
+
+    var nidm_buf: [NIDM_SIZE]u8 = undefined;
+    packNidm(3, &nidm_buf);
+    try w.addChunk(TAG_NIDM, &nidm_buf);
+    const refs = [_]NodeIdRef{
+        .{ .saved_handle = input.nodes[0].handle, .id = NodeId.fromRaw(1) },
+        .{ .saved_handle = unknown_handle, .id = NodeId.fromRaw(2) },
+    };
+    const nref_buf = try gpa.alloc(u8, nrefPayloadSize(&refs));
+    defer gpa.free(nref_buf);
+    packNref(&refs, nref_buf);
+    try w.addChunk(TAG_NREF, nref_buf);
+    try appendLedgGenr(&w, input);
+    const bytes = try w.finish();
+    defer gpa.free(bytes);
+
+    try testing.expectError(error.UnknownModuleKind, decode(TestParams, gpa, bytes));
 }
 
 test "noodle decode: unknown chunk skip / DuplicateChunk / missing required" {
@@ -1676,46 +1503,32 @@ test "noodle decode: UnsupportedSchemaVersion / CrcMismatch / CorruptLedger" {
     }
 }
 
-test "legacy MDLP/MPRJ/PTCG: integrated reader restores expected fields" {
+test "a project one schema behind is refused, not read" {
     const gpa = testing.allocator;
-    // MDLP
-    {
-        const bytes = try pattern_io.encode(TestParams, gpa, .{ .tempo = 100 }, .{ .kick_on = 0x00FF });
-        defer gpa.free(bytes);
-        var got = try decode(TestParams, gpa, bytes);
-        defer got.deinit(gpa);
-        try testing.expect(got.format == .mdlp);
-        try testing.expect(got.apply_params_pattern);
-        try testing.expect(!got.apply_graph);
-        try testing.expectEqual(@as(f32, 100), got.params.tempo);
-        try testing.expectEqual(@as(u16, 0x00FF), got.pattern.kick_on);
-    }
-    // MPRJ
-    {
-        const bytes = try encodeMprj(TestParams, gpa, .{ .tempo = 110 }, .{ .hat_on = 0x2222 }, .{ .base_seed = 7 }, .{ .row_count = 2, .loop = true });
-        defer gpa.free(bytes);
-        var got = try decode(TestParams, gpa, bytes);
-        defer got.deinit(gpa);
-        try testing.expect(got.format == .mprj);
-        try testing.expect(got.apply_seed_song);
-        try testing.expect(!got.apply_graph);
-        try testing.expectEqual(@as(u64, 7), got.seed.base_seed);
-        try testing.expectEqual(@as(u8, 2), got.song.row_count);
-    }
-    // PTCG
-    {
-        const nodes = [_]NodeEntry{.{ .handle = 3, .kind = .lfo, .x = 5, .y = 6 }};
-        const bytes = try graph_io.encodeGraph(gpa, &nodes, &.{});
-        defer gpa.free(bytes);
-        var got = try decode(TestParams, gpa, bytes);
-        defer got.deinit(gpa);
-        try testing.expect(got.format == .ptcg);
-        try testing.expect(got.apply_graph);
-        try testing.expectEqual(@as(usize, 1), got.nodes.len);
-        try testing.expectEqual(nodes[0], got.nodes[0]);
-        try testing.expect(!got.ledger.groups[0].active);
-        try testing.expectEqual(INVALID_ROLE_HANDLE, got.genr.get(.clock));
-    }
+    const input = sampleInput();
+    // Every chunk is well formed; only the schema number differs. Reading it would produce a
+    // project that looks right and is wrong, which is what the refusal exists to prevent.
+    var w = try serde.Writer.init(gpa, magic, schema_version - 1);
+    defer w.deinit();
+    try appendRequiredChunks(&w, input);
+    try appendLedgGenr(&w, input);
+    const bytes = try w.finish();
+    defer gpa.free(bytes);
+
+    try testing.expectError(error.UnsupportedSchemaVersion, decode(TestParams, gpa, bytes));
+}
+
+test "a file with another tool's magic is refused, not guessed at" {
+    const gpa = testing.allocator;
+    // A well-formed container whose only difference is the magic. Reading it would mean guessing
+    // at a layout this module does not own.
+    var w = try serde.Writer.init(gpa, magic ^ 0xFFFF_FFFF, schema_version); // any magic but ours
+    defer w.deinit();
+    try w.addChunk(TAG_SPRM, &[_]u8{0} ** packedSize(TestParams));
+    const bytes = try w.finish();
+    defer gpa.free(bytes);
+
+    try testing.expectError(error.BadMagic, decode(TestParams, gpa, bytes));
 }
 
 test "GENR remap / Ledger remap: old→new handle map" {
@@ -1752,7 +1565,49 @@ test "ModuleKind ordinal stability: sidechain=25, slew..=logic=26..30" {
     try testing.expectEqual(@as(u8, 30), @intFromEnum(graph_io.ModuleKind.logic));
 }
 
-// ── LEDG v1/v2 size fixtures (fixed-format regression) ───────────────────────
+test "an empty graph round-trips" {
+    const gpa = testing.allocator;
+    var input = sampleInput();
+    input.nodes = &.{};
+    input.edges = &.{};
+    input.node_id_refs = &.{};
+    input.next_node_id = 1;
+    const bytes = try encode(TestParams, gpa, .{}, input);
+    defer gpa.free(bytes);
+
+    var got = try decode(TestParams, gpa, bytes);
+    defer got.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), got.nodes.len);
+    try testing.expectEqual(@as(usize, 0), got.edges.len);
+    try testing.expectEqual(@as(usize, 0), got.node_id_refs.len);
+    try testing.expectEqual(@as(u64, 1), got.next_node_id);
+}
+
+test "a NODE or EDGE payload of the wrong length is corrupt" {
+    const gpa = testing.allocator;
+    const input = sampleInput();
+    const cases = [_]struct { tag: [4]u8, len: usize, want: anyerror }{
+        .{ .tag = TAG_NODE, .len = NODE_SIZE - 1, .want = error.CorruptNode },
+        .{ .tag = TAG_NODE, .len = NODE_SIZE + 1, .want = error.CorruptNode },
+        .{ .tag = TAG_EDGE, .len = EDGE_SIZE - 1, .want = error.CorruptEdge },
+        .{ .tag = TAG_EDGE, .len = EDGE_SIZE + 1, .want = error.CorruptEdge },
+    };
+    for (cases) |c| {
+        var w = try serde.Writer.init(gpa, magic, schema_version);
+        defer w.deinit();
+        try appendRequiredChunks(&w, input);
+        const bad = try gpa.alloc(u8, c.len);
+        defer gpa.free(bad);
+        @memset(bad, 0);
+        try w.addChunk(c.tag, bad);
+        try appendLedgGenr(&w, input);
+        const bytes = try w.finish();
+        defer gpa.free(bytes);
+        try testing.expectError(c.want, decode(TestParams, gpa, bytes));
+    }
+}
+
+// ── LEDG size fixtures (fixed-format regression) ─────────────────────────────
 
 /// Build a deterministic ledger with one active drum group (slot from alloc).
 fn fixtureLedgerOneGroup() group.Ledger {
@@ -1769,58 +1624,45 @@ fn fixtureLedgerOneGroup() group.Ledger {
     return ledger;
 }
 
-test "LEDG size constants: v1 legacy and v2 write formulas hold for any MAX_MODULES" {
-    // Pin the per-group sizes (N-independent) and the full-chunk formulas.
-    try testing.expectEqual(@as(usize, 16), LEDG_GROUP_HEADER_V1);
-    try testing.expectEqual(@as(usize, 24), LEDG_GROUP_HEADER_V2);
-    try testing.expectEqual(@as(usize, 224), LEDG_GROUP_SIZE_V1);
-    try testing.expectEqual(@as(usize, 232), LEDG_GROUP_SIZE_V2);
-    try testing.expectEqual(group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE_V1, LEDG_SIZE_V1);
-    try testing.expectEqual(group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE_V2, LEDG_SIZE_V2);
-    // Write path aliases the v2 constants.
-    try testing.expectEqual(LEDG_SIZE_V2, LEDG_SIZE);
-    try testing.expectEqual(LEDG_GROUP_SIZE_V2, LEDG_GROUP_SIZE);
+test "LEDG size constants: the formula holds for any MAX_MODULES" {
+    // Pin the per-group size (N-independent) and the full-chunk formula.
+    try testing.expectEqual(@as(usize, 24), LEDG_GROUP_HEADER);
+    try testing.expectEqual(@as(usize, 232), LEDG_GROUP_SIZE);
+    try testing.expectEqual(group.GROUP_HANDLE_BASE + group.MAX_GROUPS * LEDG_GROUP_SIZE, LEDG_SIZE);
 }
 
-test "LEDG v1 fixture: legacy size loads and assigns fresh identities" {
-    var src = fixtureLedgerOneGroup();
-    // Wipe identities to simulate a pre-identity on-disk image (v1 pack ignores them).
-    const gid0: group.GroupId = 0;
-    try testing.expect(src.groups[gid0].active);
-    const saved_id = src.groups[gid0].identity;
-    try testing.expect(saved_id != 0);
-    src.groups[gid0].identity = 0;
-    src.next_identity = 1;
+test "LEDG of any other length is corrupt, including the one-group-header-shorter layout" {
+    const gpa = testing.allocator;
+    const input = sampleInput();
+    var w = try serde.Writer.init(gpa, magic, schema_version);
+    defer w.deinit();
+    try appendRequiredChunks(&w, input);
+    // A chunk 8 bytes per group short of LEDG_SIZE: the shape a build without the identity field
+    // would write. It has to be refused rather than unpacked against the current header.
+    const short_len = LEDG_SIZE - group.MAX_GROUPS * 8;
+    const short = try gpa.alloc(u8, short_len);
+    defer gpa.free(short);
+    @memset(short, 0);
+    try w.addChunk(TAG_LEDG, short);
+    var gbuf: [GENR_SIZE]u8 = undefined;
+    packGenr(input.genr, &gbuf);
+    try w.addChunk(TAG_GENR, &gbuf);
+    const bytes = try w.finish();
+    defer gpa.free(bytes);
 
-    var v1: [LEDG_SIZE_V1]u8 = undefined;
-    packLedgerV1(&src, &v1);
-    try testing.expectEqual(LEDG_SIZE_V1, v1.len);
-
-    const got = try unpackLedger(&v1);
-    try testing.expect(got.groups[gid0].active);
-    try testing.expectEqual(group.MacroKind.drum_machine, got.groups[gid0].kind);
-    try testing.expect(got.groups[gid0].collapsed);
-    try testing.expectApproxEqAbs(@as(f32, 40), got.groups[gid0].pos.x, 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 50), got.groups[gid0].pos.y, 1e-5);
-    try testing.expectEqual(@as(u8, 1), got.groups[gid0].n_out);
-    try testing.expectEqual(@as(Handle, 0), got.groups[gid0].exposed_out[0].member);
-    try testing.expectEqual(@as(?group.GroupId, gid0), got.group_of[0]);
-    // Fresh identity assigned on v1 load (monotonic from 1).
-    try testing.expectEqual(@as(u64, 1), got.groups[gid0].identity);
-    try testing.expectEqual(@as(u64, 2), got.next_identity);
-    try testing.expectEqual(gid0, got.groupIdOfIdentity(1).?);
+    try testing.expectError(error.CorruptLedger, decode(TestParams, gpa, bytes));
 }
 
-test "LEDG v2 fixture: identity is preserved on pack/unpack" {
+test "LEDG fixture: identity is preserved on pack/unpack" {
     var src = fixtureLedgerOneGroup();
     const gid0: group.GroupId = 0;
     // Force a non-default identity so we are not just seeing alloc's first id.
     src.groups[gid0].identity = 0xA11CE;
     src.next_identity = 0xA11CE + 1;
 
-    var v2: [LEDG_SIZE_V2]u8 = undefined;
+    var v2: [LEDG_SIZE]u8 = undefined;
     packLedger(&src, &v2);
-    try testing.expectEqual(LEDG_SIZE_V2, v2.len);
+    try testing.expectEqual(LEDG_SIZE, v2.len);
 
     const got = try unpackLedger(&v2);
     try testing.expectEqual(@as(u64, 0xA11CE), got.groups[gid0].identity);
@@ -1828,30 +1670,6 @@ test "LEDG v2 fixture: identity is preserved on pack/unpack" {
     try testing.expectEqual(gid0, got.groupIdOfIdentity(0xA11CE).?);
     try testing.expectApproxEqAbs(@as(f32, 40), got.groups[gid0].pos.x, 1e-5);
     try testing.expectEqual(@as(?group.GroupId, gid0), got.group_of[0]);
-}
-
-test "LEDG v1→v2 migration: re-save after legacy load writes identity-bearing size" {
-    var src = fixtureLedgerOneGroup();
-    src.groups[0].identity = 0;
-    src.next_identity = 1;
-
-    var v1: [LEDG_SIZE_V1]u8 = undefined;
-    packLedgerV1(&src, &v1);
-
-    const loaded = try unpackLedger(&v1);
-    try testing.expectEqual(@as(u64, 1), loaded.groups[0].identity);
-
-    var v2: [LEDG_SIZE_V2]u8 = undefined;
-    packLedger(&loaded, &v2);
-    try testing.expectEqual(LEDG_SIZE_V2, v2.len);
-    try testing.expect(v2.len != LEDG_SIZE_V1);
-
-    const again = try unpackLedger(&v2);
-    try testing.expectEqual(@as(u64, 1), again.groups[0].identity);
-    try testing.expectEqual(loaded.groups[0].pos.x, again.groups[0].pos.x);
-    try testing.expectEqual(loaded.groups[0].pos.y, again.groups[0].pos.y);
-    try testing.expectEqual(loaded.groups[0].kind, again.groups[0].kind);
-    try testing.expectEqual(loaded.group_of[0], again.group_of[0]);
 }
 
 test "LEDG wrong size is rejected" {
@@ -1917,6 +1735,15 @@ fn appendRequiredChunks(w: *serde.Writer, input: EncodeInput) !void {
         packEdge(e, &buf);
         try w.addChunk(TAG_EDGE, &buf);
     }
+    // NIDM/NREF are required alongside a non-empty graph, so a fixture that omits them is
+    // rejected for that before it reaches whatever it meant to exercise.
+    var nidm_buf: [NIDM_SIZE]u8 = undefined;
+    packNidm(input.next_node_id, &nidm_buf);
+    try w.addChunk(TAG_NIDM, &nidm_buf);
+    const nref_buf = try testing.allocator.alloc(u8, nrefPayloadSize(input.node_id_refs));
+    defer testing.allocator.free(nref_buf);
+    packNref(input.node_id_refs, nref_buf);
+    try w.addChunk(TAG_NREF, nref_buf);
 }
 
 fn appendLedgGenr(w: *serde.Writer, input: EncodeInput) !void {
@@ -1926,16 +1753,6 @@ fn appendLedgGenr(w: *serde.Writer, input: EncodeInput) !void {
     var gbuf: [GENR_SIZE]u8 = undefined;
     packGenr(input.genr, &gbuf);
     try w.addChunk(TAG_GENR, &gbuf);
-}
-
-fn appendNidmNref(w: *serde.Writer, input: EncodeInput) !void {
-    var nidm_buf: [NIDM_SIZE]u8 = undefined;
-    packNidm(input.next_node_id, &nidm_buf);
-    try w.addChunk(TAG_NIDM, &nidm_buf);
-    var nref_buf: [2 + MAX_NPRM_NODES * NREF_ENTRY_SIZE]u8 = undefined;
-    const nref_size = nrefPayloadSize(input.node_id_refs);
-    packNref(input.node_id_refs, nref_buf[0..nref_size]);
-    try w.addChunk(TAG_NREF, nref_buf[0..nref_size]);
 }
 
 /// For NPRM fixtures: a scalar that leans non-default while still being accepted by validateParam.
@@ -2084,11 +1901,10 @@ test "NPRM round-trip: all ModuleKind descriptors + 303 fixture bit-identical" {
     try testing.expectEqualSlices(u8, bytes, again);
 }
 
-test "NPRM absent: legacy schema 1 keeps apply_node_params=false" {
+test "NPRM absent: apply_node_params stays false and the rest still loads" {
     const gpa = testing.allocator;
     const input = sampleInput();
-    // schema 1 (no NIDM/NREF) = fallback numbering
-    var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+    var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
     try appendRequiredChunks(&w, input);
     // No NPRM
@@ -2103,8 +1919,6 @@ test "NPRM absent: legacy schema 1 keeps apply_node_params=false" {
     try testing.expectEqual(@as(usize, 2), got.nodes.len);
     try testing.expectEqual(input.nodes[0], got.nodes[0]);
     try testing.expectEqual(@as(usize, 1), got.edges.len);
-    try testing.expect(got.apply_ledger);
-    try testing.expect(got.apply_genr);
     try testing.expectEqual(@as(u64, 1), got.node_id_refs[0].id.raw());
     try testing.expectEqual(@as(u64, 3), got.next_node_id);
 }
@@ -2140,7 +1954,7 @@ test "NPRM corrupt: duplicate chunk / version / short / dup name / NaN / choice 
 
     // duplicate NPRM
     {
-        var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+        var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
         try appendRequiredChunks(&w, input);
         var nprm: [4]u8 = undefined;
@@ -2155,7 +1969,7 @@ test "NPRM corrupt: duplicate chunk / version / short / dup name / NaN / choice 
     }
     // unsupported version
     {
-        var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+        var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
         try appendRequiredChunks(&w, input);
         var nprm: [4]u8 = undefined;
@@ -2169,7 +1983,7 @@ test "NPRM corrupt: duplicate chunk / version / short / dup name / NaN / choice 
     }
     // short payload
     {
-        var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+        var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
         try appendRequiredChunks(&w, input);
         try w.addChunk(TAG_NPRM, &[_]u8{ 1, 0 }); // only 2 bytes
@@ -2185,7 +1999,7 @@ test "NPRM corrupt: duplicate chunk / version / short / dup name / NaN / choice 
             .{ .name = "gain", .value_kind = VALUE_KIND_SCALAR, .value = @bitCast(@as(f32, 0.6)) },
         };
         const rec = [_]NodeParamRecord{.{ .saved_handle = 0, .params = &dup }};
-        var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+        var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
         try appendRequiredChunks(&w, input);
         const nprm_size = nprmPayloadSize(&rec);
@@ -2203,7 +2017,7 @@ test "NPRM corrupt: duplicate chunk / version / short / dup name / NaN / choice 
         const nan_bits: u32 = @bitCast(std.math.nan(f32));
         const bad = [_]NodeParam{.{ .name = "gain", .value_kind = VALUE_KIND_SCALAR, .value = nan_bits }};
         const rec = [_]NodeParamRecord{.{ .saved_handle = 0, .params = &bad }};
-        var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+        var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
         try appendRequiredChunks(&w, input);
         const nprm_size = nprmPayloadSize(&rec);
@@ -2221,7 +2035,7 @@ test "NPRM corrupt: duplicate chunk / version / short / dup name / NaN / choice 
         const inf_bits: u32 = @bitCast(std.math.inf(f32));
         const bad = [_]NodeParam{.{ .name = "gain", .value_kind = VALUE_KIND_SCALAR, .value = inf_bits }};
         const rec = [_]NodeParamRecord{.{ .saved_handle = 0, .params = &bad }};
-        var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+        var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
         try appendRequiredChunks(&w, input);
         const nprm_size = nprmPayloadSize(&rec);
@@ -2266,7 +2080,7 @@ test "NPRM corrupt: duplicate chunk / version / short / dup name / NaN / choice 
             .{ .saved_handle = 3, .params = &p0 },
             .{ .saved_handle = 3, .params = &p1 },
         };
-        var w = try serde.Writer.init(gpa, magic, schema_version_v1);
+        var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
         try appendRequiredChunks(&w, input);
         const nprm_size = nprmPayloadSize(&rec);

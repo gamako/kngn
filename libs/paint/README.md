@@ -49,8 +49,8 @@ round-trip equality breaks).
   **raw `layerPixels`** (transparency kept). PNG / numbered export (`exportPngSequence`) still
   uses `compositeStraight` (flat transparent). Undo history is not saved (load resets it).
   Layer names live in an optional chunk `LNAM` (UTF-8, immediately after the matching `LAYR`).
-  Older files without `LNAM` keep the default name (`"Layer N"`); older readers ignore unknown
-  tags (schema_version is not bumped; both forward and backward compatibility hold).
+  A layer with no `LNAM` keeps the default name (`"Layer N"`). An unknown top-level tag is
+  skipped, which is what lets an optional chunk be added without touching the schema number.
 
 ```zig
 // Display (white background)
@@ -150,9 +150,10 @@ composite / merge / duplicate (those paths look only at `pixels`). A `.text` lay
   `rasterizeLayer` (bake; kind becomes raster, pixels unchanged) /
   `setLayerKindText` (low-level setter for undo/redo of bake). `Document.addTextLayer` and related
   document ops wrap the same idea for the cel grid.
-- **`.pix` compatibility**: `document_io.zig` always stores LAYR chunks as raster pixels even for
-  text kind; text-specific metadata lives in an optional `LTXT` chunk (immediately after `LNAM`).
-  Older readers ignore `LTXT` and open the layer as raster.
+- **Text layers on disk**: a text layer's pixels are stored like any other layer's, as cels in
+  `CELS`; its kind comes from the `LAYR` type byte. The text parameters live in an optional `LTXT`
+  chunk (immediately after `LNAM`). A text layer whose `LTXT` is absent or invalid stays a text
+  layer with the default `text_params`.
 
 ## Rectangular selection
 

@@ -70,8 +70,8 @@ real-time side. The order of application at a bar boundary is
 **seed → song → pending_bar_cmd → mutate** (coexisting with the bar latch; the bar where
 a switch happens skips mutation, so evolve's mutation resets on a switch). The actions
 are `phrase_capture`, `chain_set`, `song_row`, `song_len`, `song_loop`, `song_play` and
-`song_goto` (all recorded), plus `save_project` and `load_project` (MPRJ serialisation,
-local-only and not recorded; the pattern IO's MDLP format is unchanged).
+`song_goto` (all recorded), plus `save_project` and `load_project` (local-only and not
+recorded).
 
 ## The mini-notation action
 

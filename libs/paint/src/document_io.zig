@@ -1,37 +1,23 @@
-//! document_io — Document serialization (.pix project file v4 schema) and PNG sequence export
-//! (v1 introduced; v2 cell-grid schema rewrite; v3=LayerId;
-//! v4=PLTE palette).
+//! document_io — Document serialization (the .pix project file) and PNG sequence export.
 //!
 //! Loads pixie's schema onto the `serde` versioned container (RIFF/IFF lineage).
 //! serde owns the container (magic/version/chunk/CRC); this module owns the pixie schema
 //! (DOCH/LAYR/FRAM/CELS/PLTE). serde has no file I/O, so real I/O goes
 //! through `std.Io` here (same style as existing io_png.savePNG).
 //!
-//! **schema v4 (`schema_version = 4`, current write)**: optional chunk `PLTE` (count u16 + u32×N)
-//! persists Document.palette. Empty palette omits the chunk. Reads of v3 and older get an empty palette.
-//! netsync SYNC also goes through this module, so the palette syncs automatically.
-//! **Compatibility**: the v4 reader reads schemas 2/3/4 (backward compatible). An older reader (max schema=3)
-//! rejects v4 via `ver > schema_version` (not forward compatible — a v3 reader cannot read a v4 file).
+//! **One schema is readable: `schema_version`.** A file carrying any other number is refused with
+//! `error.UnsupportedSchemaVersion` rather than read partially, so a project written by a different
+//! build of this repository fails to open instead of loading as something subtly wrong. Nothing
+//! migrates an older file; the version field is what makes the refusal explicit.
 //!
-//! **schema v3 (read compatible)**: persists LayerId (stable handle) and `next_layer_id`.
-//!
-//! **schema v2 (read compatible)**: LayerDef at Document level; cel bodies are separated from the grid and
-//! written once into CELS chunks. **No ids**, so load assigns deterministically in layer order
-//! (`next_layer_id = layer_count+1`).
-//!
-//! Read compatibility for old v1 (`frames:[]*Canvas`, pixels embedded directly in LAYR) is **not implemented**
-//! (breaking change). `decodeDocument` accepts schemas 2/3/4 and
-//! rejects anything else (v1 / future overflow) with `error.UnsupportedSchemaVersion`.
+//! netsync SYNC also goes through this module, so a document that syncs carries its palette.
 //!
 //! Format (streaming walk; all little-endian):
-//! - DOCH (one, at the start):
-//!   - v2=28B: width u32 | height u32 | layer_count u32 | frame_count u32
-//!     | selected_layer u32 | selected_frame u32 | flags u32 (reserved=0)
-//!   - v3=36B: above + next_layer_id u64
-//! - LAYR (layer_count times, right after DOCH; no pixels):
-//!   - v2=8B: type u8 (0=raster,1=text) | visible u8 | opacity u8 | blend u8 (reserved=0) | pad[4]
-//!   - v3=16B: above + id u64 (LayerId. 0=invalid is reassigned after all LAYR are read, from max explicit id+1
-//!     in order. Duplicate non-zero ids → `error.CorruptLayer`)
+//! - DOCH (one, at the start, 36B): width u32 | height u32 | layer_count u32 | frame_count u32
+//!   | selected_layer u32 | selected_frame u32 | flags u32 (reserved=0) | next_layer_id u64
+//! - LAYR (layer_count times, right after DOCH; no pixels; 16B): type u8 (0=raster,1=text) | visible u8
+//!   | opacity u8 | blend u8 (reserved=0) | pad[4] | id u64 (LayerId. 0=invalid is reassigned after all
+//!   LAYR are read, from max explicit id+1 in order. Duplicate non-zero ids → `error.CorruptLayer`)
 //!   - LNAM (optional, immediately after the matching LAYR): layer name UTF-8 (no header)
 //!   - LTXT (optional, after LNAM, kind==text only, 16B header+text): font_px f32 (bitcast→u32,LE)
 //!     | color u32(LE) | x i32(LE) | y i32(LE) | text bytes (UTF-8, no header)
@@ -39,7 +25,7 @@
 //!   | grid[layer_count] (u32 each, LE. 0xFFFFFFFF=none; otherwise serial ID)
 //! - CELS (K times, batched after all FRAM. K=unique referenced cel count; 4B+W*H*4B): compression u8(0=raw)
 //!   | pad[3] | pixels[W*H*4] (canonical BGRA u32 raw bytes, row-major)
-//! - PLTE (optional, v4, after CELS): count u16(LE) | colors[count] u32(LE each, canonical BGRA)
+//! - PLTE (optional, after CELS; absent when the palette is empty): count u16(LE) | colors[count] u32(LE each, canonical BGRA)
 //!
 //! **Serial-ID compression** (on-disk representation only; distinct from in-memory `CelId`/`CelSetSnapshot`):
 //! encode numbers from 0 in first-seen order while walking FRAM in frame order and each frame in layer order,
@@ -47,7 +33,7 @@
 //! as the new `CelId` (pushing CELS chunks into cel_pool in appearance order makes
 //! push order equal the new CelId, so no translation table is needed).
 //!
-//! **Forward compatibility / structural errors (v2-v4)**:
+//! **Structural errors**:
 //! - Unknown top-level tag → skip.
 //! - `LAYR.type` other than raster/text → **cannot skip** (grid is a fixed-length array of layer_count
 //!   indexed by LAYR appearance order) → reject whole file with `error.UnsupportedLayerType`.
@@ -58,7 +44,7 @@
 //!   Surplus CELs are allowed (auto-reclaimed after load as refcount=0).
 //! - The same serial ID (= same CelId) referenced from grids of different layers
 //!   → `error.CrossLayerCelShare` (protects the design premise that cel sharing stays within a layer).
-//! - Missing/duplicate `DOCH`, or `schema_version` other than 2/3/4 → reject.
+//! - Missing/duplicate `DOCH`, or `schema_version` other than the current one → reject.
 //!
 //! Hot-path declaration: save/load/export are **event-time only** (one menu action). Pixel-scale but
 //! not an every-frame loop, so outside the SIMD trio. Pixel payload is bulk-transferred with @memcpy
@@ -79,14 +65,8 @@ const CelId = document_mod.CelId;
 /// .pix magic (FourCC 'PIX1' as little-endian u32). Passed to serde's expected_magic.
 pub const magic: u32 = @as(u32, 'P') | (@as(u32, 'I') << 8) | (@as(u32, 'X') << 16) | (@as(u32, '1') << 24);
 /// pixie schema version (separate from serde's container_version; app-managed).
-/// write always uses the current version (v2 cell grid; v3 LayerId; v4 PLTE).
+/// Read and write are the same number: a file is this schema or it is refused.
 pub const schema_version: u16 = 4;
-/// Oldest schema accepted on read (v2 cell grid). v1 is rejected.
-pub const schema_version_min: u16 = 2;
-/// v3 schema constant (read branch / hand-written fixtures; follows the v2→v3 side-by-side pattern).
-pub const schema_version_v3: u16 = 3;
-/// v2 schema constant.
-pub const schema_version_v2: u16 = 2;
 
 const TAG_DOC: [4]u8 = "DOCH".*;
 const TAG_FRAME: [4]u8 = "FRAM".*;
@@ -96,12 +76,8 @@ const TAG_LAYER_TEXT: [4]u8 = "LTXT".*;
 const TAG_CEL: [4]u8 = "CELS".*;
 const TAG_PLTE: [4]u8 = "PLTE".*;
 
-const doc_header_size_v2: usize = 28;
-const doc_header_size_v3: usize = 36; // + next_layer_id u64 (shared by v3/v4)
-const doc_header_size: usize = doc_header_size_v3; // for encode
-const layer_header_size_v2: usize = 8;
-const layer_header_size_v3: usize = 16; // + id u64 (shared by v3/v4)
-const layer_header_size: usize = layer_header_size_v3; // for encode
+const doc_header_size: usize = 36;
+const layer_header_size: usize = 16;
 const frame_header_size: usize = 8; // grid[layer_count] is the variable-length part that follows
 const cel_header_size: usize = 4;
 const plte_header_size: usize = 2; // count u16
@@ -120,7 +96,7 @@ pub const CanvasSize = struct { w: u32, h: u32 };
 
 // ── encode / decode (bytes ⇔ Document; no file I/O) ─────────────────────
 
-/// Serialize Document to .pix bytes (caller frees). Written at the current schema (v4).
+/// Serialize Document to .pix bytes (caller frees), at `schema_version`.
 pub fn encodeDocument(doc: *Document, gpa: Allocator) ![]u8 {
     var w = try serde.Writer.init(gpa, magic, schema_version);
     errdefer w.deinit();
@@ -139,7 +115,7 @@ pub fn encodeDocument(doc: *Document, gpa: Allocator) ![]u8 {
     std.mem.writeInt(u64, doch[28..36], doc.next_layer_id, .little);
     try w.addChunk(TAG_DOC, &doch);
 
-    // LAYR(+LNAM/LTXT). No pixels (essential to v2). v3 appends id u64.
+    // LAYR(+LNAM/LTXT). No pixels: cel bodies go to CELS once each.
     for (doc.layers.items) |def| {
         var lbuf: [layer_header_size]u8 = undefined;
         lbuf[0] = if (def.kind == .text) layer_type_text else layer_type_raster;
@@ -207,7 +183,7 @@ pub fn encodeDocument(doc: *Document, gpa: Allocator) ![]u8 {
         try w.addChunk(TAG_CEL, buf);
     }
 
-    // PLTE (v4. Empty = unset, so omit the chunk).
+    // PLTE (empty = unset, so omit the chunk).
     if (doc.palette.items.len > 0) {
         const n = doc.palette.items.len;
         const buf = try gpa.alloc(u8, plte_header_size + n * 4);
@@ -231,19 +207,15 @@ fn readU64(b: []const u8) u64 {
 }
 
 /// Restore a Document from .pix bytes (any size; size limits are the caller's=pixie's job).
-/// Accepts schema_version ∈ {2,3,4} (v1 / overflow → `error.UnsupportedSchemaVersion`).
-/// v2 (no ids) assigns deterministically in layer order. Pre-v3 gets an empty palette.
+/// Accepts only `schema_version`; any other number → `error.UnsupportedSchemaVersion`.
 pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
     const container = try serde.Container.parse(bytes, magic);
-    const ver = container.schemaVersion();
-    if (ver < schema_version_min or ver > schema_version) return error.UnsupportedSchemaVersion;
-    const has_layer_ids = ver >= 3;
+    if (container.schemaVersion() != schema_version) return error.UnsupportedSchemaVersion;
 
     var it = container.iterator();
     const first = it.next() orelse return error.MissingHeader;
     if (!std.mem.eql(u8, &first.tag, &TAG_DOC)) return error.MissingHeader;
-    const expected_doch = if (has_layer_ids) doc_header_size_v3 else doc_header_size_v2;
-    if (first.payload.len != expected_doch) return error.CorruptDocument;
+    if (first.payload.len != doc_header_size) return error.CorruptDocument;
     const width = readU32(first.payload[0..4]);
     const height = readU32(first.payload[4..8]);
     const declared_layers = readU32(first.payload[8..12]);
@@ -251,7 +223,7 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
     const sel_layer = readU32(first.payload[16..20]);
     const sel_frame = readU32(first.payload[20..24]);
     // payload[24..28] = flags (reserved, unused)
-    const stored_next_layer_id: ?u64 = if (has_layer_ids) readU64(first.payload[28..36]) else null;
+    const stored_next_layer_id: u64 = readU64(first.payload[28..36]);
 
     var doc = try Document.initEmpty(gpa, width, height);
     errdefer doc.deinit();
@@ -265,7 +237,6 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
     const px_len: usize = @as(usize, width) * height;
     const expected_frame_payload = frame_header_size + @as(usize, declared_layers) * 4;
     const expected_cel_payload = cel_header_size + px_len * 4;
-    const expected_layer_payload = if (has_layer_ids) layer_header_size_v3 else layer_header_size_v2;
 
     while (it.next()) |chunk| {
         if (std.mem.eql(u8, &chunk.tag, &TAG_DOC)) {
@@ -273,15 +244,15 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
         } else if (std.mem.eql(u8, &chunk.tag, &TAG_LAYER)) {
             if (layers_done) return error.LayerAfterFrame;
             const p = chunk.payload;
-            if (p.len != expected_layer_payload) return error.CorruptLayer;
+            if (p.len != layer_header_size) return error.CorruptLayer;
             const t = p[0];
             if (t != layer_type_raster and t != layer_type_text) return error.UnsupportedLayerType;
             var def: LayerDef = .{ .kind = if (t == layer_type_text) .text else .raster };
             def.visible = p[1] != 0;
             def.opacity = p[2];
-            // LayerId: v3 from payload (0=invalid reassigned after read; non-zero duplicates rejected).
-            // v2 assigns deterministically in layer order.
-            if (has_layer_ids) {
+            // LayerId from the payload. 0=invalid is reassigned after every LAYR is read;
+            // a duplicate non-zero id is rejected.
+            {
                 const raw_id = readU64(p[8..16]);
                 if (raw_id == 0) {
                     def.id = .invalid; // After all LAYR are read, assign sequentially from max explicit id+1
@@ -292,8 +263,6 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
                     }
                     def.id = id;
                 }
-            } else {
-                def.id = doc.allocLayerId();
             }
             var namebuf: [24]u8 = undefined;
             const default_name = std.fmt.bufPrint(&namebuf, "Layer {d}", .{doc.layers.items.len + 1}) catch "Layer";
@@ -302,7 +271,7 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
             last_layer_idx = doc.layers.items.len - 1;
         } else if (std.mem.eql(u8, &chunk.tag, &TAG_LAYER_NAME)) {
             // Apply only when the previous chunk was a valid LAYR (last_layer_idx is not
-            // reset by LNAM/LTXT = LTXT can target the same layer. Same safety valve as v1).
+            // reset by LNAM/LTXT = LTXT can target the same layer).
             if (last_layer_idx) |li| {
                 if (canvas_mod.isValidLayerName(chunk.payload)) doc.layers.items[li].setName(chunk.payload);
             }
@@ -346,7 +315,7 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
             doc.next_cel_id += 1;
             last_layer_idx = null;
         } else if (std.mem.eql(u8, &chunk.tag, &TAG_PLTE)) {
-            // v4 palette (absent from pre-v3 files. Multiple PLTE: last write wins).
+            // Palette (absent when empty. Multiple PLTE: last write wins).
             const p = chunk.payload;
             if (p.len < plte_header_size) return error.CorruptPalette;
             const count: usize = std.mem.readInt(u16, p[0..2], .little);
@@ -368,9 +337,9 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
     if (frame_count == 0) return error.MissingFrame;
     if (frame_count != declared_frames) return error.FrameCountMismatch;
 
-    // v3: reassign id=0 (invalid) slots in layer order from max explicit id+1.
+    // Reassign id=0 (invalid) slots in layer order from max explicit id+1.
     // Immediate assign-while-reading is forbidden (can collide with later explicit ids).
-    if (has_layer_ids) {
+    {
         var max_explicit: u64 = 0;
         for (doc.layers.items) |def| {
             const v = @intFromEnum(def.id);
@@ -430,10 +399,9 @@ pub fn decodeDocument(bytes: []const u8, gpa: Allocator) !Document {
         if (doc.layers.items[l].kind == .text) doc.normalizeTextLayerLinks(gpa, l);
     }
 
-    // LayerId allocation cursor: v3 takes DOCH's next_layer_id and defensively raises it if below
-    // max(id)+1 after reassignment. v2 already has
-    // next_layer_id = layer_count+1 from allocLayerId during load.
-    if (stored_next_layer_id) |n| doc.next_layer_id = n;
+    // LayerId allocation cursor: take DOCH's next_layer_id, then raise it defensively if it sits
+    // below max(id)+1 after reassignment.
+    doc.next_layer_id = stored_next_layer_id;
     for (doc.layers.items) |def| {
         const v = @intFromEnum(def.id);
         if (v >= doc.next_layer_id) doc.next_layer_id = v + 1;
@@ -663,12 +631,13 @@ test "peekCanvasSize: reads DOCH w/h before restore" {
 
 // ── Forward compatibility / structural errors (hand-built containers via serde.Writer) ────────────
 
-fn docChunk(w: u32, h: u32, layer_count: u32, frame_count: u32, selected_layer: u32, selected_frame: u32) [doc_header_size]u8 {
-    return docChunkV3(w, h, layer_count, frame_count, selected_layer, selected_frame, @as(u64, layer_count) + 1);
+/// `docChunk` with the ids a freshly written document would carry.
+fn docChunkAutoIds(w: u32, h: u32, layer_count: u32, frame_count: u32, selected_layer: u32, selected_frame: u32) [doc_header_size]u8 {
+    return docChunk(w, h, layer_count, frame_count, selected_layer, selected_frame, @as(u64, layer_count) + 1);
 }
 
-fn docChunkV3(w: u32, h: u32, layer_count: u32, frame_count: u32, selected_layer: u32, selected_frame: u32, next_layer_id: u64) [doc_header_size_v3]u8 {
-    var d: [doc_header_size_v3]u8 = undefined;
+fn docChunk(w: u32, h: u32, layer_count: u32, frame_count: u32, selected_layer: u32, selected_frame: u32, next_layer_id: u64) [doc_header_size]u8 {
+    var d: [doc_header_size]u8 = undefined;
     std.mem.writeInt(u32, d[0..4], w, .little);
     std.mem.writeInt(u32, d[4..8], h, .little);
     std.mem.writeInt(u32, d[8..12], layer_count, .little);
@@ -680,40 +649,19 @@ fn docChunkV3(w: u32, h: u32, layer_count: u32, frame_count: u32, selected_layer
     return d;
 }
 
-fn docChunkV2(w: u32, h: u32, layer_count: u32, frame_count: u32, selected_layer: u32, selected_frame: u32) [doc_header_size_v2]u8 {
-    var d: [doc_header_size_v2]u8 = undefined;
-    std.mem.writeInt(u32, d[0..4], w, .little);
-    std.mem.writeInt(u32, d[4..8], h, .little);
-    std.mem.writeInt(u32, d[8..12], layer_count, .little);
-    std.mem.writeInt(u32, d[12..16], frame_count, .little);
-    std.mem.writeInt(u32, d[16..20], selected_layer, .little);
-    std.mem.writeInt(u32, d[20..24], selected_frame, .little);
-    std.mem.writeInt(u32, d[24..28], 0, .little);
-    return d;
+/// `layerChunk` with the first LayerId.
+fn layerChunkAutoId(ltype: u8, visible: bool, opacity: u8) [layer_header_size]u8 {
+    return layerChunk(ltype, visible, opacity, 1);
 }
 
-fn layerChunk(ltype: u8, visible: bool, opacity: u8) [layer_header_size]u8 {
-    return layerChunkV3(ltype, visible, opacity, 1);
-}
-
-fn layerChunkV3(ltype: u8, visible: bool, opacity: u8, id: u64) [layer_header_size_v3]u8 {
-    var b: [layer_header_size_v3]u8 = undefined;
+fn layerChunk(ltype: u8, visible: bool, opacity: u8, id: u64) [layer_header_size]u8 {
+    var b: [layer_header_size]u8 = undefined;
     b[0] = ltype;
     b[1] = @intFromBool(visible);
     b[2] = opacity;
     b[3] = 0;
     @memset(b[4..8], 0);
     std.mem.writeInt(u64, b[8..16], id, .little);
-    return b;
-}
-
-fn layerChunkV2(ltype: u8, visible: bool, opacity: u8) [layer_header_size_v2]u8 {
-    var b: [layer_header_size_v2]u8 = undefined;
-    b[0] = ltype;
-    b[1] = @intFromBool(visible);
-    b[2] = opacity;
-    b[3] = 0;
-    @memset(b[4..8], 0);
     return b;
 }
 
@@ -753,10 +701,10 @@ test "forward compatibility: skip unknown chunk tags and still read known layer/
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    const doch = docChunk(2, 2, 1, 1, 0, 0);
+    const doch = docChunkAutoIds(2, 2, 1, 1, 0, 0);
     try w.addChunk(TAG_DOC, &doch);
     try w.addChunk("XxYy".*, "future-unknown");
-    const lay = layerChunk(layer_type_raster, true, 255);
+    const lay = layerChunkAutoId(layer_type_raster, true, 255);
     try w.addChunk(TAG_LAYER, &lay);
     const frm = try frameChunk(gpa, 0, 100, &.{0});
     defer gpa.free(frm);
@@ -774,11 +722,11 @@ test "forward compatibility: skip unknown chunk tags and still read known layer/
     for (lc.layers.items[0].pixels) |p| try testing.expectEqual(@as(u32, 0xFF010203), p);
 }
 
-test "v1 schema is rejected with an explicit error (v1 compatibility not implemented; breaking change)" {
+test "schema 1 is refused with an explicit error" {
     const gpa = testing.allocator;
-    var w = try serde.Writer.init(gpa, magic, 1); // schema_version=1 (old-format equivalent)
+    var w = try serde.Writer.init(gpa, magic, 1);
     defer w.deinit();
-    const doch = docChunk(1, 1, 1, 1, 0, 0);
+    const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
     try w.addChunk(TAG_DOC, &doch);
     const bytes = try w.finish();
     defer gpa.free(bytes);
@@ -789,7 +737,7 @@ test "schema_version overflow is also rejected" {
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version + 1);
     defer w.deinit();
-    const doch = docChunk(1, 1, 1, 1, 0, 0);
+    const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
     try w.addChunk(TAG_DOC, &doch);
     const bytes = try w.finish();
     defer gpa.free(bytes);
@@ -836,7 +784,7 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 0, 1, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 0, 1, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
         try w.addChunk(TAG_DOC, &doch);
         const bytes = try w.finish();
@@ -847,9 +795,9 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 1, 1, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
-        const lay = layerChunk(2, true, 255); // type=2 is unknown
+        const lay = layerChunkAutoId(2, true, 255); // type=2 is unknown
         try w.addChunk(TAG_LAYER, &lay);
         const bytes = try w.finish();
         defer gpa.free(bytes);
@@ -859,12 +807,12 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 1, 1, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
         const frm = try frameChunk(gpa, 0, 100, &.{grid_none});
         defer gpa.free(frm);
         try w.addChunk(TAG_FRAME, frm);
-        const lay = layerChunk(layer_type_raster, true, 255);
+        const lay = layerChunkAutoId(layer_type_raster, true, 255);
         try w.addChunk(TAG_LAYER, &lay);
         const bytes = try w.finish();
         defer gpa.free(bytes);
@@ -874,9 +822,9 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 1, 1, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
-        const lay = layerChunk(layer_type_raster, true, 255);
+        const lay = layerChunkAutoId(layer_type_raster, true, 255);
         try w.addChunk(TAG_LAYER, &lay);
         const frm = try frameChunk(gpa, 0, 100, &.{0});
         defer gpa.free(frm);
@@ -893,9 +841,9 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(2, 2, 1, 1, 0, 0); // Expect 2x2=16B pixels
+        const doch = docChunkAutoIds(2, 2, 1, 1, 0, 0); // Expect 2x2=16B pixels
         try w.addChunk(TAG_DOC, &doch);
-        const lay = layerChunk(layer_type_raster, true, 255);
+        const lay = layerChunkAutoId(layer_type_raster, true, 255);
         try w.addChunk(TAG_LAYER, &lay);
         const frm = try frameChunk(gpa, 0, 100, &.{0});
         defer gpa.free(frm);
@@ -915,9 +863,9 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 1, 2, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 1, 2, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
-        const lay = layerChunk(layer_type_raster, true, 255);
+        const lay = layerChunkAutoId(layer_type_raster, true, 255);
         try w.addChunk(TAG_LAYER, &lay);
         const frm = try frameChunk(gpa, 0, 100, &.{grid_none});
         defer gpa.free(frm);
@@ -930,9 +878,9 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 2, 1, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 2, 1, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
-        const lay = layerChunk(layer_type_raster, true, 255);
+        const lay = layerChunkAutoId(layer_type_raster, true, 255);
         try w.addChunk(TAG_LAYER, &lay);
         const frm = try frameChunk(gpa, 0, 100, &.{ grid_none, grid_none });
         defer gpa.free(frm);
@@ -945,9 +893,9 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, magic, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 1, 1, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
-        const lay = layerChunk(layer_type_raster, true, 255);
+        const lay = layerChunkAutoId(layer_type_raster, true, 255);
         try w.addChunk(TAG_LAYER, &lay);
         const frm = try frameChunk(gpa, 0, 100, &.{0}); // serial 0 but no CEL
         defer gpa.free(frm);
@@ -960,7 +908,7 @@ test "structural errors: returns each error" {
     {
         var w = try serde.Writer.init(gpa, 0xDEADBEEF, schema_version);
         defer w.deinit();
-        const doch = docChunk(1, 1, 1, 1, 0, 0);
+        const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
         try w.addChunk(TAG_DOC, &doch);
         const bytes = try w.finish();
         defer gpa.free(bytes);
@@ -972,11 +920,11 @@ test "decode: cross-layer CelId sharing is rejected (same serial ID referenced f
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    const doch = docChunk(1, 1, 2, 1, 0, 0); // 2 layer / 1 frame
+    const doch = docChunkAutoIds(1, 1, 2, 1, 0, 0); // 2 layer / 1 frame
     try w.addChunk(TAG_DOC, &doch);
-    const lay0 = layerChunkV3(layer_type_raster, true, 255, 1);
+    const lay0 = layerChunk(layer_type_raster, true, 255, 1);
     try w.addChunk(TAG_LAYER, &lay0);
-    const lay1 = layerChunkV3(layer_type_raster, true, 255, 2);
+    const lay1 = layerChunk(layer_type_raster, true, 255, 2);
     try w.addChunk(TAG_LAYER, &lay1);
     // frame0: layer0=serial0, layer1=serial0 (same serial ID from different layers)
     const frm = try frameChunk(gpa, 0, 100, &.{ 0, 0 });
@@ -994,9 +942,9 @@ test "decode: surplus CEL (refcount 0) is auto-reclaimed (nulled at refcount=0)"
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    const doch = docChunk(1, 1, 1, 1, 0, 0);
+    const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
     try w.addChunk(TAG_DOC, &doch);
-    const lay = layerChunk(layer_type_raster, true, 255);
+    const lay = layerChunkAutoId(layer_type_raster, true, 255);
     try w.addChunk(TAG_LAYER, &lay);
     const frm = try frameChunk(gpa, 0, 100, &.{grid_none}); // No references
     defer gpa.free(frm);
@@ -1017,9 +965,9 @@ test "decode defensive text-layer normalization: broken link state corrected to 
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    const doch = docChunk(1, 1, 1, 2, 0, 0); // 1 layer(text) / 2 frame
+    const doch = docChunkAutoIds(1, 1, 1, 2, 0, 0); // 1 layer(text) / 2 frame
     try w.addChunk(TAG_DOC, &doch);
-    const lay = layerChunk(layer_type_text, true, 255);
+    const lay = layerChunkAutoId(layer_type_text, true, 255);
     try w.addChunk(TAG_LAYER, &lay);
     try w.addChunk(TAG_LAYER_NAME, "T");
     const txt = try textChunk(gpa, 12, 0xFFFFFFFF, 0, 0, "X");
@@ -1185,7 +1133,7 @@ test "reset + direct layerPixels write + commitActiveLayerToCel → save/load pi
     try testing.expectEqualSlices(u32, px, loaded.celPixels(loaded.gridGet(0, 0).?).?);
 }
 
-test "LayerId: .pix v3 round-trip keeps id/next_layer_id + id stable after reorder" {
+test "LayerId: .pix round-trip keeps id/next_layer_id + id stable after reorder" {
     const gpa = testing.allocator;
     var doc = try Document.init(gpa, 2, 2);
     defer doc.deinit();
@@ -1200,7 +1148,7 @@ test "LayerId: .pix v3 round-trip keeps id/next_layer_id + id stable after reord
 
     const bytes = try encodeDocument(&doc, gpa);
     defer gpa.free(bytes);
-    // Schema equals current schema_version (v4)
+    // Written at the current schema_version
     const container = try serde.Container.parse(bytes, magic);
     try testing.expectEqual(schema_version, container.schemaVersion());
 
@@ -1218,48 +1166,35 @@ test "LayerId: .pix v3 round-trip keeps id/next_layer_id + id stable after reord
     try testing.expectEqual(@as(LayerId, @enumFromInt(next_before)), loaded.layerIdAt(idx).?);
 }
 
-test "LayerId: old schema v2 fixture assigns deterministically in layer order (fallback)" {
+test "a document one schema behind is refused, not read" {
     const gpa = testing.allocator;
-    // Hand-written v2 container (LAYR 8B, DOCH 28B, no ids)
-    var w = try serde.Writer.init(gpa, magic, 2);
+    // A container whose chunks are all well formed, differing only in the schema number. Reading it
+    // would produce a document that looks right and is wrong, which is what the refusal prevents.
+    var w = try serde.Writer.init(gpa, magic, schema_version - 1);
     defer w.deinit();
-    const doch = docChunkV2(2, 2, 2, 1, 0, 0);
+    const doch = docChunk(2, 2, 1, 1, 0, 0, 2);
     try w.addChunk(TAG_DOC, &doch);
-    const lay0 = layerChunkV2(layer_type_raster, true, 255);
-    try w.addChunk(TAG_LAYER, &lay0);
-    try w.addChunk(TAG_LAYER_NAME, "A");
-    const lay1 = layerChunkV2(layer_type_raster, false, 128);
-    try w.addChunk(TAG_LAYER, &lay1);
-    try w.addChunk(TAG_LAYER_NAME, "B");
-    const frm = try frameChunk(gpa, 0, 100, &.{ grid_none, grid_none });
+    const lay = layerChunk(layer_type_raster, true, 255, 1);
+    try w.addChunk(TAG_LAYER, &lay);
+    const frm = try frameChunk(gpa, 0, 100, &.{grid_none});
     defer gpa.free(frm);
     try w.addChunk(TAG_FRAME, frm);
     const bytes = try w.finish();
     defer gpa.free(bytes);
 
-    var loaded = try decodeDocument(bytes, gpa);
-    defer loaded.deinit();
-    try testing.expectEqual(@as(usize, 2), loaded.layers.items.len);
-    // Deterministic assign 1, 2 in layer order
-    try testing.expectEqual(@as(LayerId, @enumFromInt(1)), loaded.layerIdAt(0).?);
-    try testing.expectEqual(@as(LayerId, @enumFromInt(2)), loaded.layerIdAt(1).?);
-    try testing.expectEqual(@as(u64, 3), loaded.next_layer_id);
-    try testing.expectEqualStrings("A", loaded.layers.items[0].name());
-    try testing.expectEqualStrings("B", loaded.layers.items[1].name());
-    try testing.expectEqual(false, loaded.layers.items[1].visible);
-    try testing.expectEqual(@as(u8, 128), loaded.layers.items[1].opacity);
+    try testing.expectError(error.UnsupportedSchemaVersion, decodeDocument(bytes, gpa));
 }
 
-test "LayerId: v3 duplicate ids rejected with CorruptLayer" {
+test "LayerId: duplicate ids rejected with CorruptLayer" {
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
     // ids=[7,7] → reject the hazard that layerIndexOf only returns the first
-    const doch = docChunkV3(1, 1, 2, 1, 0, 0, 8);
+    const doch = docChunk(1, 1, 2, 1, 0, 0, 8);
     try w.addChunk(TAG_DOC, &doch);
-    const lay0 = layerChunkV3(layer_type_raster, true, 255, 7);
+    const lay0 = layerChunk(layer_type_raster, true, 255, 7);
     try w.addChunk(TAG_LAYER, &lay0);
-    const lay1 = layerChunkV3(layer_type_raster, true, 255, 7);
+    const lay1 = layerChunk(layer_type_raster, true, 255, 7);
     try w.addChunk(TAG_LAYER, &lay1);
     const frm = try frameChunk(gpa, 0, 100, &.{ grid_none, grid_none });
     defer gpa.free(frm);
@@ -1269,21 +1204,21 @@ test "LayerId: v3 duplicate ids rejected with CorruptLayer" {
     try testing.expectError(error.CorruptLayer, decodeDocument(bytes, gpa));
 }
 
-test "LayerId: v3 mixed id=0 reassigns from max+1 without colliding with explicit ids" {
+test "LayerId: mixed id=0 reassigns from max+1 without colliding with explicit ids" {
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    // ids=[0, 5, 0] → older code could assign 1 while reading and collide with explicit id=1.
-    // Current: explicit max=5 → assign invalids 6, 7 in layer order → [6, 5, 7]
-    const doch = docChunkV3(1, 1, 3, 1, 0, 0, 1); // Raise stored next defensively even if small
+    // ids=[0, 5, 0]: assigning while reading would hand out 1 and could collide with a later explicit id.
+    // Explicit max=5 → assign invalids 6, 7 in layer order → [6, 5, 7]
+    const doch = docChunk(1, 1, 3, 1, 0, 0, 1); // Raise stored next defensively even if small
     try w.addChunk(TAG_DOC, &doch);
-    const lay0 = layerChunkV3(layer_type_raster, true, 255, 0);
+    const lay0 = layerChunk(layer_type_raster, true, 255, 0);
     try w.addChunk(TAG_LAYER, &lay0);
     try w.addChunk(TAG_LAYER_NAME, "zero0");
-    const lay1 = layerChunkV3(layer_type_raster, true, 128, 5);
+    const lay1 = layerChunk(layer_type_raster, true, 128, 5);
     try w.addChunk(TAG_LAYER, &lay1);
     try w.addChunk(TAG_LAYER_NAME, "five");
-    const lay2 = layerChunkV3(layer_type_raster, false, 200, 0);
+    const lay2 = layerChunk(layer_type_raster, false, 200, 0);
     try w.addChunk(TAG_LAYER, &lay2);
     try w.addChunk(TAG_LAYER_NAME, "zero1");
     const frm = try frameChunk(gpa, 0, 100, &.{ grid_none, grid_none, grid_none });
@@ -1458,9 +1393,9 @@ test "exportSpriteSheet: huge columns/margin → SheetTooLarge (checked arithmet
     }));
 }
 
-// ── v4 PLTE ──────────────────────────────────────────────────
+// ── PLTE ─────────────────────────────────────────────────────
 
-test "v4 PLTE: palette round-trip" {
+test "PLTE: palette round-trip" {
     const gpa = testing.allocator;
     var doc = try Document.init(gpa, 2, 2);
     defer doc.deinit();
@@ -1470,7 +1405,7 @@ test "v4 PLTE: palette round-trip" {
 
     const bytes = try encodeDocument(&doc, gpa);
     defer gpa.free(bytes);
-    // Current write is schema v4
+    // Written at the current schema_version
     const container = try serde.Container.parse(bytes, magic);
     try testing.expectEqual(schema_version, container.schemaVersion());
 
@@ -1482,13 +1417,13 @@ test "v4 PLTE: palette round-trip" {
     try testing.expectEqual(@as(u32, 0xFF0000FF), loaded.palette.items[2]);
 }
 
-test "v3 read: palette is empty (no PLTE)" {
+test "the current schema without a PLTE chunk loads with an empty palette" {
     const gpa = testing.allocator;
-    var w = try serde.Writer.init(gpa, magic, schema_version_v3);
+    var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    const doch = docChunkV3(2, 2, 1, 1, 0, 0, 2);
+    const doch = docChunk(2, 2, 1, 1, 0, 0, 2);
     try w.addChunk(TAG_DOC, &doch);
-    const lay = layerChunkV3(layer_type_raster, true, 255, 1);
+    const lay = layerChunk(layer_type_raster, true, 255, 1);
     try w.addChunk(TAG_LAYER, &lay);
     const frm = try frameChunk(gpa, 0, 100, &.{grid_none});
     defer gpa.free(frm);
@@ -1502,7 +1437,7 @@ test "v3 read: palette is empty (no PLTE)" {
     try testing.expectEqual(@as(usize, 1), loaded.layers.items.len);
 }
 
-test "v4: empty palette omits PLTE; round-trip stays empty" {
+test "empty palette omits PLTE; round-trip stays empty" {
     const gpa = testing.allocator;
     var doc = try Document.init(gpa, 2, 2);
     defer doc.deinit();
@@ -1518,9 +1453,9 @@ test "still reads PLTE after an unknown chunk (tag skip within the same schema)"
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    const doch = docChunk(2, 2, 1, 1, 0, 0);
+    const doch = docChunkAutoIds(2, 2, 1, 1, 0, 0);
     try w.addChunk(TAG_DOC, &doch);
-    const lay = layerChunk(layer_type_raster, true, 255);
+    const lay = layerChunkAutoId(layer_type_raster, true, 255);
     try w.addChunk(TAG_LAYER, &lay);
     const frm = try frameChunk(gpa, 0, 100, &.{grid_none});
     defer gpa.free(frm);
@@ -1543,9 +1478,9 @@ test "PLTE: more than 256 colors → CorruptPalette" {
     const gpa = testing.allocator;
     var w = try serde.Writer.init(gpa, magic, schema_version);
     defer w.deinit();
-    const doch = docChunk(1, 1, 1, 1, 0, 0);
+    const doch = docChunkAutoIds(1, 1, 1, 1, 0, 0);
     try w.addChunk(TAG_DOC, &doch);
-    const lay = layerChunk(layer_type_raster, true, 255);
+    const lay = layerChunkAutoId(layer_type_raster, true, 255);
     try w.addChunk(TAG_LAYER, &lay);
     const frm = try frameChunk(gpa, 0, 100, &.{grid_none});
     defer gpa.free(frm);
