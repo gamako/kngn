@@ -1,7 +1,7 @@
 // Shared font abstraction (libs/font).
 //
-// All font implementations (comptime bitmap / runtime BDF / OutlineFont(TTF/OTF))
-// satisfy a single `Font` vtable interface plus a coverage(α)-based
+// All font implementations (comptime bitmap / OutlineFont(TTF/OTF)) satisfy a single
+// `Font` vtable interface plus a coverage(α)-based
 // shared draw path. gui talks to fonts through this interface.
 //
 // pixel/geom primitives (Rect/Vec2/RenderTarget/Color) are canonically defined here;

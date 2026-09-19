@@ -408,7 +408,7 @@ libraries keep their own licenses (see each directory's LICENSE):
 | Component | License | Location |
 |---|---|---|
 | Press Start 2P (font) | SIL OFL 1.1 | [`libs/font/LICENSE`](libs/font/LICENSE) |
-| Spleen (bitmap font) | BSD-2-Clause | [`libs/gui/LICENSE`](libs/gui/LICENSE) / [`examples/05_text_rendering/assets/LICENSE-spleen`](examples/05_text_rendering/assets/LICENSE-spleen) |
+| Spleen (bitmap font) | BSD-2-Clause | [`libs/gui/LICENSE`](libs/gui/LICENSE) |
 | LodePNG (dev tools only; not shipped in the build) | zlib License | [`libs/png/tools/lodepng/LICENSE`](libs/png/tools/lodepng/LICENSE) |
 
 Some samples such as `examples/19_color_emoji` load OS system fonts (Apple Color Emoji and

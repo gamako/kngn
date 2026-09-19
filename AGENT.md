@@ -101,7 +101,7 @@ kngn/
 │                      #   the native pull loop and the wasm rAF push (no double-buffer helper or snapshot renderer exists)
 │   └── control/       # the control and observation plane (ADR-007 R3): harness, frame_prof,
 │                      #   action_registry, command, copilot, netsync
-├── src/               # Zig not yet moved into libs (main.zig, dsp/, gamepad.zig, text.zig)
+├── src/               # Zig not yet moved into libs (main.zig, dsp/, gamepad.zig)
 ├── kit/kit.zig        # the public umbrella module (ADR-007 R4). Applications and external consumers import only this
 ├── examples/          # samples 01..48, run from the root with run-example_NN, plus image/ (a shared asset)
 ├── libs/              # L2–L3, portable libraries (platform-independent, unit testable headless)
@@ -154,7 +154,7 @@ Each example directory is its own package: its `build.zig.zon` names this reposi
 is one way to obtain `kit`, and a sample takes the same one an application outside this
 repository takes.** `kit` is the surface with a stability promise (ADR-020); the individual
 modules the samples import by name are aliases of the instances `kit` holds, reachable but
-not promised (`text` and `paint` in particular are in flux). A standalone build targets a
+not promised (`paint` in particular is in flux). A standalone build targets a
 native backend; asking one for wasm stops with a message naming `zig build package-web`.
 
 ## The platform backends
@@ -275,7 +275,7 @@ Gates that build the published surface from outside: `check-consumer`, `check-te
 `check-examples-standalone`, `check-editor-standalone`.
 
 Individual tests (all in the aggregate; `zig build -h` lists them with descriptions):
-`test-core` `test-gui` `test-png-roundtrip` `test-png-format` `test-text` `test-font`
+`test-core` `test-gui` `test-png-roundtrip` `test-png-format` `test-font`
 `test-vector` `test-sprite` `test-pixelops` `test-serde` `test-recipe` `test-dsp` `test-synth`
 `test-spectrogram` `test-scope` `test-harness` `test-frame-prof` `test-appshell` `test-midi`
 `test-sound` `test-platform-clipboard` `test-gui-leak`, and the input translation tests that

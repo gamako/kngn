@@ -157,7 +157,7 @@ shells alone**, which makes the judgement simple (R6, R8).
   immediately.
 - Moving existing files is **deferred** (R8). No big-bang rewrite, so regression
   risk stays low. The low-risk moves go first: `src/dsp` → `libs/audio`,
-  `sprite`/`text` → `libs/gfx`, the harness → `core/control`, the editor core →
+  `sprite` → `libs/gfx`, the harness → `core/control`, the editor core →
   `libs/paint`.
 - build.zig defines the module graph and the `kit` re-exports. **A dependency
   violation becomes a build error**, so the rules are kept mechanically.
@@ -222,8 +222,9 @@ shells alone**, which makes the judgement simple (R6, R8).
 - **Which files actually moved** (the low-risk set only): `src/platform*` and
   `src/audio*` → `core/`; `src/harness.zig` → `core/control/harness.zig`;
   `apps/editor/core/` → `libs/paint/src/` (root `paint.zig`);
-  `apps/synth/{spectrogram,scope}.zig` → `libs/viz/src/`. **`src/dsp`, `sprite`, `text` and others stay put under R8**
+  `apps/synth/{spectrogram,scope}.zig` → `libs/viz/src/`. **`src/dsp`, `sprite` and others stay put under R8**
   (to be moved into libs/audio and libs/gfx by whichever task next touches them).
+  `src/text.zig` was removed rather than moved; see the 2026-09-19 revision note.
   The harness keeps the module name `"harness"` to minimise churn; renaming it to
   `"control"` is decided when `control/` grows beyond one file.
 - The **versioning and semver** of `kit` is not settled here. It is decided by a
@@ -287,3 +288,10 @@ shells alone**, which makes the judgement simple (R6, R8).
 - 2026-07-30 The versioning open question above is closed by ADR-020, which
   also states the maturity-gate conditions a flux lib must satisfy before
   promotion into `kit`.
+- 2026-09-19 `src/text.zig` (the runtime BDF parser) and the published `text`
+  alias were deleted rather than moved: the only in-repo caller was the sample
+  that demonstrated them, and `libs/gui` already bakes its bitmap font with a
+  separate comptime BDF parser. R8 and the rest of R1-R8 are unchanged, and the
+  remaining `src/` residents named above still move by the rule R8 states. R8
+  now reads with one addition: an unused implementation may be removed rather
+  than moved.

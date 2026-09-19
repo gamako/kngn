@@ -207,7 +207,8 @@ fn drawGlyph(font: BitmapFont, target: RenderTarget, glyph_idx: u8, x: i32, y: i
 }
 
 // ============================================================
-// comptime BDF parser (independent of src/text.zig; no allocator)
+// comptime BDF parser: bakes the embedded font into a glyph table at build time (no allocator,
+// nothing parsed at run time)
 // ============================================================
 
 fn hexDigit(c: u8) u8 {

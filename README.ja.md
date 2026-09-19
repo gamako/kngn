@@ -301,7 +301,7 @@ KNGN = 顕現。「AI が作れる」「AI が動かせる」の次に置いて�
 | コンポーネント | ライセンス | 場所 |
 |---|---|---|
 | Press Start 2P（フォント） | SIL OFL 1.1 | [`libs/font/LICENSE`](libs/font/LICENSE) |
-| Spleen（ビットマップフォント） | BSD-2-Clause | [`libs/gui/LICENSE`](libs/gui/LICENSE) / [`examples/05_text_rendering/assets/LICENSE-spleen`](examples/05_text_rendering/assets/LICENSE-spleen) |
+| Spleen（ビットマップフォント） | BSD-2-Clause | [`libs/gui/LICENSE`](libs/gui/LICENSE) |
 | LodePNG（開発ツール専用。ビルド成果物には含まれない） | zlib License | [`libs/png/tools/lodepng/LICENSE`](libs/png/tools/lodepng/LICENSE) |
 
 `examples/19_color_emoji` などの一部サンプルは OS のシステムフォント（Apple Color Emoji ほか）を

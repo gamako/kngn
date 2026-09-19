@@ -1,20 +1,21 @@
-// === Bitmap font (BDF) text rendering demo ===
+// === Outline font text rendering demo ===
 //
 // What this demo shows:
-// 1. Load a BDF font via @embedFile + text.BitmapFont.initFromBdf
+// 1. Bind an OutlineFont to a pixel size over the font family libs/font vendors
 // 2. Draw strings at arbitrary positions (top-left / centre / line breaks / input echo)
 // 3. A practical debug overlay combined with FpsCounter
 
 const std = @import("std");
 const platform = @import("platform");
 const keyboard = @import("keyboard");
-const text = @import("text");
 const fontmod = @import("font");
 const FpsCounter = @import("fps_counter").FpsCounter;
 
 const FRAME_PERIOD_S: f64 = 1.0 / 60.0;
 
-const font_bdf = @embedFile("assets/font.bdf");
+/// The size glyphs are rasterized at. Press Start 2P is a pixel typeface, so a whole number
+/// of pixels keeps its stems on the pixel grid.
+const FONT_PX: f32 = 16;
 
 pub fn main() !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
@@ -27,8 +28,12 @@ pub fn main() !void {
     var window = try platform.Window.create(800, 600, "05: Text Rendering Demo");
     defer window.destroy();
 
-    var font = try text.BitmapFont.initFromBdf(allocator, font_bdf);
-    defer font.deinit(allocator);
+    // libs/font vendors Press Start 2P (libs/font/LICENSE), so this sample ships no font of its
+    // own and needs no system font lookup. `face` parses the sfnt tables once and `font` binds it
+    // to a pixel size; `font` borrows `face`, so `face` outlives it.
+    const face = try fontmod.FontFace.init(fontmod.default_font_bytes);
+    var font = fontmod.OutlineFont.init(allocator, &face, FONT_PX);
+    defer font.deinit();
 
     var fps_counter = FpsCounter.init(1.0);
     var fps_cached: u32 = 0;
@@ -77,6 +82,7 @@ pub fn main() !void {
             const fbh_i32: i32 = @intCast(fbh);
 
             // Draw through the shared Font interface. RenderTarget + clip + Color.
+            // Glyphs are rasterized on first use and cached inside the OutlineFont.
             const f = font.asFont();
             const target = fontmod.RenderTarget{ .pixels = fb.pixels, .width = fbw, .height = fbh };
             const clip = fontmod.Rect{ .x = 0, .y = 0, .w = fbw, .h = fbh };

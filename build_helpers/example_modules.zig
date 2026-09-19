@@ -28,7 +28,6 @@ pub const Module = enum {
     sprite,
     fps_counter,
     fixed_timestep,
-    text,
     gui,
     png,
     font,
@@ -128,11 +127,11 @@ test "a declaration naming one module parses" {
 }
 
 test "several names parse, order does not matter" {
-    const result = expectParse(".{ .modules = .{ \"font\", \"platform\", \"text\" } }");
+    const result = expectParse(".{ .modules = .{ \"font\", \"platform\", \"sprite\" } }");
     try std.testing.expect(result.tag == .ok);
     try std.testing.expect(result.modules.contains(.font));
     try std.testing.expect(result.modules.contains(.platform));
-    try std.testing.expect(result.modules.contains(.text));
+    try std.testing.expect(result.modules.contains(.sprite));
 }
 
 test "features default to nothing enabled, except text input" {

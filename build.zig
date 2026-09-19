@@ -20,7 +20,7 @@ const APP_NAME = "kngn_demo";
 // Shared modules (SharedModules / PlatformModules) must always go through link() /
 // linkCoreException() / linkAppException(). Bare addImport is allowed only for
 //   - wiring exe/test/bench to a module-internal root (not a cross-layer shared module)
-//   - wiring examples/ and legacy src/ helpers (keyboard/sprite/text, etc.)
+//   - wiring examples/ and legacy src/ helpers (keyboard/sprite, etc.)
 //     (R5 kit-only enforcement targets apps/ only; examples keep legacy wiring as teaching material)
 // the cases above.
 //
@@ -633,7 +633,6 @@ pub fn build(b: *std.Build) void {
         publishModuleAlias(b, "sprite", wasm_pub_shared.sprite);
         publishModuleAlias(b, "fixed_timestep", wasm_pub_shared.fixed_timestep);
         publishModuleAlias(b, "fps_counter", wasm_pub_shared.fps_counter);
-        publishModuleAlias(b, "text", wasm_pub_shared.text);
         publishModuleAlias(b, "audio", wasm_pub_shared.audio.mod);
         publishModuleAlias(b, "gamepad", wasm_pub_shared.gamepad.mod);
         publishModuleAlias(b, "pixelops", wasm_pub_shared.pixelops.mod);
@@ -751,13 +750,12 @@ pub fn build(b: *std.Build) void {
     // so a caller registering a different pointer under a taken name stops the build.
     //
     // Being reachable is not a stability promise. `kit` is the surface that carries one
-    // (ADR-020); everything here may change with no notice, and `text` and `paint` are
-    // explicitly still in flux.
+    // (ADR-020); everything here may change with no notice, and `paint` is explicitly
+    // still in flux.
     publishModuleAlias(b, "keyboard", shared_modules.keyboard);
     publishModuleAlias(b, "sprite", shared_modules.sprite);
     publishModuleAlias(b, "fixed_timestep", shared_modules.fixed_timestep);
     publishModuleAlias(b, "fps_counter", shared_modules.fps_counter);
-    publishModuleAlias(b, "text", shared_modules.text);
     publishModuleAlias(b, "audio", shared_modules.audio.mod);
     publishModuleAlias(b, "midi", shared_modules.midi.mod);
     publishModuleAlias(b, "gamepad", shared_modules.gamepad.mod);
@@ -2391,20 +2389,6 @@ pub fn build(b: *std.Build) void {
     test_platform_windows_input_step.dependOn(&run_platform_windows_input_test.step);
 
     // ========================================
-    // text.zig tests (BDF parser + draw)
-    // ========================================
-    const text_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/text.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    text_test_mod.addImport("font", shared_modules.font.mod); // text.zig uses the shared Font IF
-    const text_test = b.addTest(.{ .root_module = text_test_mod });
-    const run_text_test = b.addRunArtifact(text_test);
-    const test_text_step = b.step("test-text", "Run BDF parser and text rendering tests");
-    test_text_step.dependOn(&run_text_test.step);
-
-    // ========================================
     // libs/gfx/src/sprite.zig tests (blend / drawSprite / drawSpriteEx)
     // ========================================
     const sprite_test_png = b.createModule(.{
@@ -3021,7 +3005,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(test_png_roundtrip_step);
     test_step.dependOn(test_core_step);
     test_step.dependOn(test_png_format_step);
-    test_step.dependOn(test_text_step);
     test_step.dependOn(test_sprite_step);
     test_step.dependOn(test_gfx_step);
     test_step.dependOn(test_kit_step);
@@ -3731,7 +3714,6 @@ const SharedModules = struct {
     sprite: *std.Build.Module, // Same as above
     fixed_timestep: *std.Build.Module, // Same as above
     fps_counter: *std.Build.Module, // Same as above
-    text: *std.Build.Module, // Same as above
     png: TaggedModule,
     font: TaggedModule,
     gui: TaggedModule,
@@ -3931,12 +3913,6 @@ const SharedModules = struct {
         link(font, pixelops); // Color.blend in color.zig delegates here
         link(font, vector); // outline coverage rasterizer
 
-        // src/text.zig depends on font because it implements the shared Font IF (libs/font).
-        const text_mod = b.createModule(.{
-            .root_source_file = b.path("src/text.zig"),
-        });
-        text_mod.addImport("font", font.mod);
-
         // External public module. dep.module("gui"). Depends on font.
         const gui: TaggedModule = .{ .layer = .lib, .name = "gui", .mod = if (is_wasm)
             b.createModule(.{ .root_source_file = b.path("libs/gui/src/gui.zig") })
@@ -4120,7 +4096,6 @@ const SharedModules = struct {
             .sprite = sprite,
             .fixed_timestep = fixed_timestep_mod,
             .fps_counter = fps_counter_mod,
-            .text = text_mod,
             .png = png,
             .font = font,
             .gui = gui,
@@ -4161,7 +4136,6 @@ const ExampleNeeds = struct {
     needs_sprite: bool,
     needs_fps_counter: bool,
     needs_fixed_timestep: bool,
-    needs_text: bool,
     needs_gui: bool,
     needs_png: bool,
     needs_font: bool,
@@ -4224,7 +4198,6 @@ fn exampleDeclFromFile(b: *std.Build, zon_rel_path: []const u8) ExampleDecl {
             .needs_sprite = set.contains(.sprite),
             .needs_fps_counter = set.contains(.fps_counter),
             .needs_fixed_timestep = set.contains(.fixed_timestep),
-            .needs_text = set.contains(.text),
             .needs_gui = set.contains(.gui),
             .needs_png = set.contains(.png),
             .needs_font = set.contains(.font),
@@ -4293,7 +4266,6 @@ fn addExampleExe(
     if (needs.needs_sprite) exe.root_module.addImport("sprite", common.sprite);
     if (needs.needs_fps_counter) exe.root_module.addImport("fps_counter", common.fps_counter);
     if (needs.needs_fixed_timestep) exe.root_module.addImport("fixed_timestep", common.fixed_timestep);
-    if (needs.needs_text) exe.root_module.addImport("text", common.text);
     if (needs.needs_gui) exe.root_module.addImport("gui", common.gui.mod);
     if (needs.needs_png) exe.root_module.addImport("png", common.png.mod);
     if (needs.needs_font) exe.root_module.addImport("font", common.font.mod);
