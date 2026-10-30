@@ -76,7 +76,7 @@ are rasterized in bounded visible bands instead of allocating a full mask.
 |---|---|---|---|
 | `pushEvent`, `setComposition` | yes — staged | yes — applies now | yes — staged |
 | Widgets, `ctx.custom`, `beginBox`/`endBox`, `beginDisabled`, `tooltip`, `tooltipBox`, `claimFocus`, `endFrame` | no | yes | no |
-| `popupMenu`, `popupMenuStacked`, `menuBarPopup` | yes — detached layer root | no | yes |
+| `popupMenu`, `popupMenuStacked`, `dialog`, `menuBarPopup` | no | yes — builds a separate layer root | no |
 | `beginFrame` | yes | no | yes |
 
 **Input may be handed over at any point in the loop.** Outside a frame it is staged and applied

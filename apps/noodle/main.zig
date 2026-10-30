@@ -3870,6 +3870,11 @@ pub fn main(init: std.process.Init) !void {
                 gui_ctx.endBox();
             }
             gui_ctx.endBox();
+            // The dropdown is a layer of this frame, anchored on the title menuBar built above.
+            if (!app.native_menu_active) {
+                const menu_res = gui.menuBarPopup(&gui_ctx, app.menuCommandsSlice(), &app.menu_bar_state);
+                if (menu_res.selected) |id| app.dispatchCommand(id);
+            }
             if (!gui_ctx.input.mouse_buttons.left) app.releaseParamEdits();
             gui_ctx.endFrame();
             Prof.mark(.ui_build);
@@ -3881,10 +3886,6 @@ pub fn main(init: std.process.Init) !void {
                     runAutoLayout(&app);
                     app.initial_layout_done = true;
                 }
-            }
-            if (!app.native_menu_active) {
-                const menu_res = gui.menuBarPopup(&gui_ctx, app.menuCommandsSlice(), &app.menu_bar_state);
-                if (menu_res.selected) |id| app.dispatchCommand(id);
             }
             app.captureParamRows(&gui_ctx);
             app.advanceParamEdits();

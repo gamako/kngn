@@ -953,6 +953,13 @@ pub fn build(b: *std.Build) void {
         addBuildStep(b, "build-noodle", "Build noodle only (uses -Dplatform option)", dp);
     }
 
+    // Start each editor app without a display and drive its own menu bar. The GUI menu bar is
+    // the path every backend without a native menu takes (Linux, Windows, KNGN_HEADLESS=1), and
+    // a macOS run with a display never reaches it, so nothing else exercises it.
+    const test_headless_start_step = b.step("test-headless-start", "Start pixie and noodle with KNGN_HEADLESS=1 and open their GUI menu bar");
+    addHeadlessStart(b, test_headless_start_step, default_pixie.?, "tests/headless-start/pixie.txt");
+    if (default_noodle) |dp| addHeadlessStart(b, test_headless_start_step, dp, "tests/headless-start/noodle.txt");
+
     // ----- The command line tool -----
     // One binary with a subcommand per line of work: `kngn ctl` drives a running app's harness,
     // `kngn mcp` serves that harness to an MCP client. Standalone exe of pure std + std.Io.net
@@ -3024,6 +3031,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(test_platform_facade_step);
     test_step.dependOn(test_platform_menu_step);
     test_step.dependOn(test_platform_null_step);
+    test_step.dependOn(test_headless_start_step);
     test_step.dependOn(test_platform_clipboard_step);
     test_step.dependOn(test_copilot_step);
     test_step.dependOn(test_netsync_step);
@@ -4499,6 +4507,30 @@ fn addRunStep(
     // otherwise has nothing telling it that this one waits.
     const run_step = b.step(name, b.fmt("{s} [does not return until the app exits]", .{description}));
     run_step.dependOn(&run_cmd.step);
+}
+
+// ============================================================
+// Helper: replay a harness script against an app with no display
+// The app exits non-zero on a panic or a failed `expect`, which fails the step. Expecting the
+// exit code (rather than inheriting stdio) lets the result be cached until the exe or the
+// script changes.
+// ============================================================
+fn addHeadlessStart(
+    b: *std.Build,
+    step: *std.Build.Step,
+    exe: *std.Build.Step.Compile,
+    script: []const u8,
+) void {
+    const run = b.addRunArtifact(exe);
+    run.setName(b.fmt("headless start {s}", .{exe.name}));
+    run.setEnvironmentVariable("KNGN_HEADLESS", "1");
+    run.setEnvironmentVariable("KNGN_HARNESS_SCRIPT", b.path(script).getPath(b));
+    // A listener inherited from the caller's environment conflicts with the script and disables
+    // the harness, and a headless app with no harness never exits.
+    run.removeEnvironmentVariable("KNGN_HARNESS_LISTEN");
+    run.addFileInput(b.path(script));
+    run.expectExitCode(0);
+    step.dependOn(&run.step);
 }
 
 // ============================================================

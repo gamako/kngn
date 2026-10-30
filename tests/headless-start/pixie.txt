@@ -1,0 +1,16 @@
+# Replayed by `zig build test-headless-start` with KNGN_HEADLESS=1. Without a native menu the
+# app draws its own menu bar, so this opens and closes the File dropdown through it.
+step 3
+inject mouse_move 28 20
+step 1
+inject mouse_down left
+step 1
+inject mouse_up left
+step 2
+expect menu open=File
+inject key_down ESCAPE
+step 1
+inject key_up ESCAPE
+step 2
+expect menu open=none
+quit

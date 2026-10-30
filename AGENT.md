@@ -278,7 +278,8 @@ Individual tests (all in the aggregate; `zig build -h` lists them with descripti
 `test-core` `test-gui` `test-png-roundtrip` `test-png-format` `test-font`
 `test-vector` `test-sprite` `test-pixelops` `test-serde` `test-recipe` `test-dsp` `test-synth`
 `test-spectrogram` `test-scope` `test-harness` `test-frame-prof` `test-appshell` `test-midi`
-`test-sound` `test-platform-clipboard` `test-gui-leak`, and the input translation tests that
+`test-sound` `test-platform-clipboard` `test-gui-leak`, `test-headless-start` (pixie and noodle
+started with `KNGN_HEADLESS=1`, driving their own menu bar), and the input translation tests that
 need no display (`test-platform-input` `-wayland-input` `-windows-input` `-convert`
 `test-platform-types`).
 
